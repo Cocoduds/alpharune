@@ -473,6 +473,12 @@ namespace {
 /// * The move played is the most visited root option (ties by the RNG), not
 ///   a draw in proportion to the visits; the visits are reported
 ///   (SearchSummary) for a recorder.
+/// Which rune pays a point of Energy or Power: no strategy to search, so the
+/// search answers it with the engine's own order (IsMctsAgent::setSearchEveryDecision).
+bool isRunePayment(const Prompt& p) {
+    return p.kind == PromptKind::RuneForEnergy || p.kind == PromptKind::RuneForPower;
+}
+
 class IsMctsSearch {
 public:
     /// Makes the world of one simulation, at the root's decision.
@@ -490,6 +496,11 @@ public:
           max_simulations_(max_simulations), root_player_keys_(root_player_keys) {}
 
     std::mt19937_64& rng() { return rng_; }
+
+    /// Answer decisions that are not worth branching on without a tree node
+    /// (see isUnbranched). On by default.
+    void setSkipUnbranched(bool on) { skip_unbranched_ = on; }
+    bool skipsUnbranched() const { return skip_unbranched_; }
 
     /// Search the decision whose options are `live_legal`, one world per
     /// simulation from `make_world`.
@@ -605,6 +616,7 @@ private:
     }
 
     std::vector<double> simulate(::open_spiel::State& state) {
+        if (skip_unbranched_) playUnbranched(state);
         if (state.IsTerminal()) return state.Returns();
 
         const std::vector<::open_spiel::Action> legal = state.LegalActions();
@@ -666,11 +678,35 @@ private:
         return candidates[dist(rng_)];
     }
 
+    /// Plays forward through decisions the search does not branch on: one
+    /// legal action, or a rune payment (the engine's first option, the order
+    /// it would take the runes in). Each would otherwise cost a tree node and
+    /// end a simulation at a leaf that differs from its parent in nothing the
+    /// evaluator reads.
+    void playUnbranched(::open_spiel::State& state) {
+        auto* rb = dynamic_cast<openspiel::RiftboundState*>(&state);
+        while (!state.IsTerminal()) {
+            const std::vector<::open_spiel::Action> legal = state.LegalActions();
+            if (legal.size() == 1) {
+                state.ApplyAction(legal.front());
+                continue;
+            }
+            if (rb && isRunePayment(rb->decisionPrompt())) {
+                const std::vector<int> ids =
+                    openspiel::actionIds(rb->legalIntents(), rb->engineState());
+                state.ApplyAction(ids.front());
+                continue;
+            }
+            return;
+        }
+    }
+
     std::mt19937_64 rng_;
     std::shared_ptr<::open_spiel::algorithms::Evaluator> evaluator_;
     double uct_c_;
     int max_simulations_;
     bool root_player_keys_;
+    bool skip_unbranched_ = true;
     ::open_spiel::Player root_player_ = 0;
     std::map<Key, Node> nodes_;
     std::map<int, Child> root_;   // by index into the live legal list
@@ -763,6 +799,7 @@ IsMctsAgent::~IsMctsAgent() = default;
 const SearchSummary& IsMctsAgent::lastSearch() const { return impl_->last; }
 void IsMctsAgent::setCheckWorlds(bool on) { impl_->check_worlds = on; }
 long IsMctsAgent::worldsChecked() const { return impl_->worlds_checked; }
+void IsMctsAgent::setSearchEveryDecision(bool on) { impl_->search->setSkipUnbranched(!on); }
 
 Intent IsMctsAgent::selectAction(const GameState& state,
                                  const std::vector<Intent>& legal_actions) {
@@ -779,6 +816,19 @@ Intent IsMctsAgent::selectAction(const GameState& state,
     const openspiel::RiftboundState* os_state =
         impl_->mirror->rootFor(state, legal_actions);
     if (legal_actions.size() == 1) {
+        impl_->last.chosen = 0;
+        return legal_actions.front();
+    }
+    // Which rune pays: the engine's first option, unsearched (setSearchEveryDecision).
+    if (impl_->search->skipsUnbranched() && os_state && !os_state->IsTerminal() &&
+        isRunePayment(os_state->decisionPrompt())) {
+        const Intent& first = os_state->legalIntents().front();
+        for (size_t i = 0; i < legal_actions.size(); ++i) {
+            if (legal_actions[i] == first) {
+                impl_->last.chosen = static_cast<int>(i);
+                return legal_actions[i];
+            }
+        }
         impl_->last.chosen = 0;
         return legal_actions.front();
     }

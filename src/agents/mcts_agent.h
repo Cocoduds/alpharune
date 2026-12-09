@@ -159,6 +159,14 @@ public:
     /// Worlds checked so far.
     long worldsChecked() const;
 
+    /// Search every decision, as before the skip below existed (for
+    /// comparison). Default off: decisions with one option, and which rune
+    /// pays (PromptKind::RuneForEnergy / RuneForPower), are answered without
+    /// searching — live with the engine's first option, and inside a
+    /// simulation without a tree node — so the tree's depth goes to decisions
+    /// that matter.
+    void setSearchEveryDecision(bool on);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

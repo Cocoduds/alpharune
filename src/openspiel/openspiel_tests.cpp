@@ -1455,6 +1455,9 @@ TEST_F(IsMctsHonestTest, EveryWorldOfAGameAgreesWithWhatTheSearcherKnows) {
         constexpr int kSims = 10;
         ::riftbound::IsMctsAgent agent(yi_, fiora_, "ignored", seed, seed + 5, kSims);
         agent.setCheckWorlds(true);
+        // Worlds at every kind of decision, rune payments included (the
+        // default answers those without a search, so it would draw fewer).
+        agent.setSearchEveryDecision(true);
         RecordingSearcher searcher(agent);
         ::riftbound::RandomPlayerAgent other(seed ^ 0x77u);
         ::riftbound::EventBus bus;
