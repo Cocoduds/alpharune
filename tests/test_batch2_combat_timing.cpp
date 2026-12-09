@@ -251,6 +251,32 @@ TEST_F(Batch2Combat, D76_WujuBladesman_ThePlus2EndsWithTheCombat) {
     EXPECT_EQ(o(defender).current_might, 4);
 }
 
+// CR 468.1.a.1: the Combat Cleanup inserts "3c. Heal all Units." — every unit
+// on the board, not only the units at the battlefield where the combat was
+// (CR 143.3.b.2). Found in play: a damaged unit in base kept its damage after
+// a combat elsewhere.
+TEST_F(Batch2Combat, CombatCleanup_HealsAllUnitsNotOnlyThoseAtTheCombat) {
+    auto attacker = addUnit(P1, kInvalidId, 2, 0);
+    auto defender = addUnit(P2, kInvalidId, 4, 0);
+    auto in_base = addUnit(P1, kInvalidId, 3);            // P1's base
+    auto elsewhere = addUnit(P2, kInvalidId, 3, 1);       // the other battlefield
+    state.battlefields[1].controller = P2;
+    o(in_base).damage_marked = 1;
+    o(elsewhere).damage_marked = 2;
+    stageCombat(0, P1);
+    withEngine([&](GameEngine& e) {
+        e.testHook_runCombat(BattlefieldId::fromRaw(0));
+        settleLikeTheEngine(e);
+    });
+    EXPECT_FALSE(onBoard(attacker));                      // 2 vs 4: the attacker dies
+    ASSERT_TRUE(onBoard(defender));
+    EXPECT_EQ(o(defender).damage_marked, 0);              // healed, as before the fix
+    ASSERT_TRUE(onBoard(in_base));
+    EXPECT_EQ(o(in_base).damage_marked, 0);
+    ASSERT_TRUE(onBoard(elsewhere));
+    EXPECT_EQ(o(elsewhere).damage_marked, 0);
+}
+
 // azir__azir__s20261119 D:362: `AZIR SOVEREIGN: attack -> moved 1 token
 // unit(s) to this battlefield` / `DAMAGE_STEP: BF#1 ATK=[Recruit(2M), Azir,
 // Sovereign(11M), Sand Soldier(2M)]` — the token that was just moved to

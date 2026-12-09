@@ -7483,14 +7483,7 @@ void GameEngine::combatResolutionStep(BattlefieldId bf_id) {
     processLethalDamage();
 
     // Heal surviving units (CR 461.1.a.1)
-    for (auto& [id, obj] : state_.objects.atLocation(LocationId{BattlefieldLocation{bf_id}})) {
-        if (obj.isUnit() && obj.isAtBattlefield()) {
-            auto unit_bf = obj.battlefieldId();
-            if (unit_bf && *unit_bf == bf_id) {
-                obj.damage_marked = 0;
-            }
-        }
-    }
+    healAllUnits();
 
     // Recall attackers if defenders still present (CR 461.1.a.2)
     auto att_remaining = state_.unitsAt(BattlefieldLocation{bf_id}, attacker);
