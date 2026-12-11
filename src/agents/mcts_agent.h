@@ -179,6 +179,12 @@ public:
     /// about which card is where (WorldSampler::setKnownDecklist).
     void setKnowsOpponentDecklist(bool on);
 
+    /// Search only one of each group of identical options (two copies of a
+    /// card in the same state: the same choice to the decider, by
+    /// openspiel::visibleDescription). On by default; off searches each copy
+    /// separately, as before.
+    void setMergeTwins(bool on);
+
     /// Debugging: record each search's tree (slower; off by default) so that
     /// lastTree() can print it — the options, visits and values of every
     /// node, and what was played through between them. Nothing is written

@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -633,6 +634,10 @@ public:
     void setEvaluator(std::shared_ptr<::open_spiel::algorithms::Evaluator> evaluator) {
         evaluator_ = std::move(evaluator);
     }
+    /// Offer one option per group of identical ones (see distinctActions).
+    /// On by default.
+    void setMergeTwins(bool on) { merge_twins_ = on; }
+
     /// Play each leaf forward until it is quiet before scoring it
     /// (RiftboundWeightedEvaluator::settle). Off by default.
     void setSettleLeaves(bool on) { settle_leaves_ = on; }
@@ -732,6 +737,17 @@ private:
             }
         }
         if (offered.empty()) return;
+        if (merge_twins_) {
+            // Identical options (two copies of a card in the same state): only
+            // the first of each group is searched. Descriptions are the
+            // decider's view, the same in every world, so every world keeps
+            // the same live options.
+            const std::vector<::open_spiel::Action> keep = distinctActions(world);
+            for (auto it = offered.begin(); it != offered.end();) {
+                if (std::binary_search(keep.begin(), keep.end(), it->second)) ++it;
+                else it = offered.erase(it);
+            }
+        }
         if (record_db_) {
             NodeInfo& info = info_[kRootKey];
             if (info.header.empty()) info.header = headerOf(world);
@@ -787,7 +803,7 @@ private:
         if (record_db_) recordEdge(state, auto_played);
         if (state.IsTerminal()) return state.Returns();
 
-        const std::vector<::open_spiel::Action> legal = state.LegalActions();
+        const std::vector<::open_spiel::Action> legal = distinctActions(state);
         const ::open_spiel::Player player = state.CurrentPlayer();
         const Key key = keyOf(state);
         if (record_db_) recordNode(key, state, legal);
@@ -865,7 +881,9 @@ private:
     void playUnbranched(::open_spiel::State& state, std::map<std::string, int>* played = nullptr) {
         auto* rb = dynamic_cast<openspiel::RiftboundState*>(&state);
         while (!state.IsTerminal()) {
-            const std::vector<::open_spiel::Action> legal = state.LegalActions();
+            // Distinct options: a decision between identical copies only is
+            // not a decision either.
+            const std::vector<::open_spiel::Action> legal = distinctActions(state);
             if (played && rb && (legal.size() == 1 || isRunePayment(rb->decisionPrompt())))
                 ++(*played)[toString(rb->decisionPrompt().kind)];
             if (legal.size() == 1) {
@@ -882,6 +900,62 @@ private:
         }
     }
 
+    /// The legal actions (ascending), keeping only the first of each group of
+    /// identical options: options the decider sees exactly the same way
+    /// (openspiel::visibleDescription — same card, place, Might, damage,
+    /// statuses, buffs, keywords, gear; never an object id), such as two
+    /// copies of a unit in the same state. Such options share an action slot
+    /// (they are "twins"), so only options sharing a slot are compared.
+    std::vector<::open_spiel::Action> distinctActions(const ::open_spiel::State& state) const {
+        const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
+        if (!merge_twins_ || !rb || state.IsTerminal()) return state.LegalActions();
+        // The action ids, computed once (LegalActions() would compute them
+        // again): the sorted legal list is built from them here, as
+        // RiftboundState::LegalActions does.
+        const std::vector<Intent>& intents = rb->legalIntents();
+        const GameState& g = rb->engineState();
+        const std::vector<int> ids = openspiel::actionIds(intents, g);
+        std::vector<::open_spiel::Action> legal;
+        legal.reserve(ids.size());
+        for (int id : ids) {
+            if (id == openspiel::kNoActionId) return state.LegalActions();   // it reports the error
+            legal.push_back(static_cast<::open_spiel::Action>(id));
+        }
+        std::sort(legal.begin(), legal.end());
+        legal.erase(std::unique(legal.begin(), legal.end()), legal.end());
+        if (legal.size() < 2) return legal;
+
+        std::map<int, std::vector<size_t>> by_slot;   // slot -> indices into intents
+        bool shared = false;
+        for (size_t j = 0; j < ids.size(); ++j) {
+            auto& members = by_slot[openspiel::actionIdSlot(ids[j])];
+            members.push_back(j);
+            shared = shared || members.size() > 1;
+        }
+        if (!shared) return legal;   // no two options share a slot: no twins
+
+        std::set<::open_spiel::Action> drop;
+        for (const auto& [slot, members] : by_slot) {
+            if (members.size() < 2) continue;
+            std::vector<std::vector<int64_t>> desc;
+            desc.reserve(members.size());
+            for (size_t j : members) desc.push_back(openspiel::visibleDescription(intents[j], g));
+            for (size_t a = 0; a < members.size(); ++a) {
+                if (drop.count(ids[members[a]])) continue;
+                for (size_t b = 0; b < members.size(); ++b) {
+                    if (a == b || ids[members[a]] == ids[members[b]]) continue;
+                    if (desc[a] == desc[b] && ids[members[a]] < ids[members[b]])
+                        drop.insert(ids[members[b]]);
+                }
+            }
+        }
+        if (drop.empty()) return legal;
+        std::vector<::open_spiel::Action> out;
+        out.reserve(legal.size() - drop.size());
+        for (auto a : legal) if (!drop.count(a)) out.push_back(a);
+        return out;
+    }
+
     std::mt19937_64 rng_;
     std::shared_ptr<::open_spiel::algorithms::Evaluator> evaluator_;
     double uct_c_;
@@ -889,6 +963,7 @@ private:
     bool root_player_keys_;
     bool skip_unbranched_ = true;
     bool settle_leaves_ = false;
+    bool merge_twins_ = true;
     ::open_spiel::Player root_player_ = 0;
     std::map<Key, Node> nodes_;
     std::map<int, Child> root_;   // by index into the live legal list
@@ -1122,6 +1197,8 @@ void IsMctsAgent::setRecordTree(bool on) {
 std::string IsMctsAgent::lastTree(int max_depth, int min_visits) const {
     return impl_->search->dumpTree(max_depth, min_visits);
 }
+
+void IsMctsAgent::setMergeTwins(bool on) { impl_->search->setMergeTwins(on); }
 
 void IsMctsAgent::setWeightedEvaluator(bool settle_leaves) {
     impl_->search->setEvaluator(std::make_shared<RiftboundWeightedEvaluator>());
