@@ -7,6 +7,7 @@
 #include "engine/prompt_description.h"
 
 #include "agents/determinizer.h"
+#include "agents/policy_net.h"
 #include "ml/feature_extractor.h"
 #include "openspiel/action_vocab.h"
 #include "openspiel/riftbound_game.h"
@@ -770,6 +771,14 @@ public:
     /// The exploration constant of the tree policy (UCT's c).
     void setExploration(double c) { uct_c_ = c; }
 
+    /// PUCT with priors from `policy` instead of UCB1 (nullptr: back to UCB1):
+    /// an option's score is Q + c * P * sqrt(N) / (1 + n), Q of an unvisited
+    /// option the mean of the node's visited ones; no "try each option once".
+    void setPolicy(std::shared_ptr<PolicyNet> policy, double c) {
+        policy_ = std::move(policy);
+        puct_c_ = c;
+    }
+
     /// Best-reply blend (0 = plain averaging, the default): see blendBestReply.
     void setBestReplyWeight(double w) { best_reply_weight_ = w; }
 
@@ -814,6 +823,7 @@ public:
     SearchSummary step(const WorldMaker& make_world, const std::vector<Intent>& live_legal) {
         nodes_.clear();
         root_.clear();
+        root_prior_.clear();
         info_.clear();
         edges_.clear();
         SearchSummary out;
@@ -864,6 +874,9 @@ private:
         /// counted while the best-reply blend is on). An option the decider
         /// always has (pass) has availability 1.
         std::map<::open_spiel::Action, int> available;
+        /// PUCT priors by action, computed in the first world that reached the
+        /// node (an action seen only in a later world gets its prior then).
+        std::map<::open_spiel::Action, double> prior;
         int total_visits = kUnexpanded;
     };
     static constexpr int kUnexpanded = -1;
@@ -921,7 +934,13 @@ private:
         for (const auto& [index, action] : offered) {
             if (root_.find(index) == root_.end()) { untried = true; break; }
         }
-        if (untried) {
+        if (policy_) {
+            std::vector<int> keys;
+            std::vector<::open_spiel::Action> actions;
+            for (const auto& [index, action] : offered) { keys.push_back(index); actions.push_back(action); }
+            fillPriors(root_prior_, keys, actions, world);
+            chosen = selectPuct(root_, root_prior_, keys);
+        } else if (untried) {
             std::vector<int> order;
             for (const auto& [index, action] : offered) order.push_back(index);
             std::shuffle(order.begin(), order.end(), rng_);
@@ -996,7 +1015,11 @@ private:
         for (::open_spiel::Action a : legal) {
             if (node.children.find(a) == node.children.end()) { untried = true; break; }
         }
-        if (untried) {
+        if (policy_) {
+            std::vector<::open_spiel::Action> keys(legal.begin(), legal.end());
+            fillPriors(node.prior, keys, legal, state);
+            chosen = selectPuct(node.children, node.prior, keys);
+        } else if (untried) {
             std::vector<::open_spiel::Action> order = legal;
             std::shuffle(order.begin(), order.end(), rng_);
             for (::open_spiel::Action a : order) {
@@ -1058,6 +1081,60 @@ private:
         const double mine = (1.0 - w) * returns[player] + w * *best;
         returns[player] = mine;
         returns[1 - player] = -mine;   // two players, zero sum
+    }
+
+    /// Fill `prior` for the `keys` it lacks: the policy's softmax over all of
+    /// `actions` (parallel to `keys`) in `state`, from its decider's view.
+    template <class K>
+    void fillPriors(std::map<K, double>& prior, const std::vector<K>& keys,
+                    const std::vector<::open_spiel::Action>& actions, const ::open_spiel::State& state) {
+        bool missing = false;
+        for (const K& k : keys) if (!prior.count(k)) { missing = true; break; }
+        if (!missing) return;
+        const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
+        std::vector<double> p(keys.size(), 1.0 / std::max<size_t>(keys.size(), 1));
+        if (rb) {
+            ml::extractStateFeatures(rb->engineState(), seatOf(state.CurrentPlayer()),
+                                     openspiel::sharedCards().db, policy_features_);
+            std::vector<int> ids(actions.begin(), actions.end());
+            p = PolicyNet::softmax(policy_->logits(policy_features_, ids));
+        }
+        for (size_t i = 0; i < keys.size(); ++i) prior.emplace(keys[i], p[i]);
+    }
+
+    /// PUCT: argmax over `keys` of Q + c * P * sqrt(N) / (1 + n); Q of an
+    /// unvisited option is the mean of the visited ones (0 if none).
+    template <class K>
+    K selectPuct(const std::map<K, Child>& children, const std::map<K, double>& prior,
+                 const std::vector<K>& keys) {
+        int total = 0, visited = 0;
+        double sum = 0;
+        for (const K& k : keys) {
+            const auto it = children.find(k);
+            if (it == children.end() || it->second.visits == 0) continue;
+            total += it->second.visits;
+            sum += it->second.return_sum;
+            visited += it->second.visits;
+        }
+        const double fpu = visited > 0 ? sum / visited : 0.0;
+        const double root_n = std::sqrt(static_cast<double>(std::max(total, 1)));
+        double best = -std::numeric_limits<double>::infinity();
+        std::vector<std::pair<K, double>> values;
+        for (const K& k : keys) {
+            const auto it = children.find(k);
+            const int n = it == children.end() ? 0 : it->second.visits;
+            const double q = n > 0 ? it->second.return_sum / n : fpu;
+            const auto pit = prior.find(k);
+            const double p = pit == prior.end() ? 1.0 / keys.size() : pit->second;
+            const double v = q + puct_c_ * p * root_n / (1 + n);
+            values.emplace_back(k, v);
+            best = std::max(best, v);
+        }
+        std::vector<K> candidates;
+        for (const auto& [k, v] : values) if (v > best - kTieTolerance) candidates.push_back(k);
+        if (candidates.size() == 1) return candidates.front();
+        std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
+        return candidates[dist(rng_)];
     }
 
     ::open_spiel::Action selectUct(const Node& node,
@@ -1188,6 +1265,10 @@ private:
     ::open_spiel::Player root_player_ = 0;
     std::map<Key, Node> nodes_;
     std::map<int, Child> root_;   // by index into the live legal list
+    std::map<int, double> root_prior_;   // PUCT priors of the root, by live index
+    std::shared_ptr<PolicyNet> policy_;
+    double puct_c_ = 1.5;
+    std::vector<float> policy_features_;
 
     // ── Tree recording (setRecordTree / dumpTree) ──
     // Root options are keyed by live index, other nodes' by action id.
@@ -1422,6 +1503,9 @@ std::string IsMctsAgent::lastTree(int max_depth, int min_visits) const {
 void IsMctsAgent::setMergeTwins(bool on) { impl_->search->setMergeTwins(on); }
 
 void IsMctsAgent::setExploration(double c) { impl_->search->setExploration(c); }
+void IsMctsAgent::setPolicyNet(const std::string& path, double puct_c) {
+    impl_->search->setPolicy(std::make_shared<PolicyNet>(PolicyNet::load(path)), puct_c);
+}
 
 void IsMctsAgent::setSettlePastTurn(bool on) { impl_->search->setSettlePastTurn(on); }
 

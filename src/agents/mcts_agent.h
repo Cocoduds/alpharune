@@ -203,6 +203,11 @@ public:
     /// worse, so a node's average sits closer to its best option's value.
     void setExploration(double c);
 
+    /// Guide the search with a trained policy net (an RBPN file, loaded once
+    /// per path): PUCT, an option's score Q + puct_c * P * sqrt(N) / (1 + n)
+    /// with P the net's prior, instead of UCB1. Replaces setExploration's c.
+    void setPolicyNet(const std::string& path, double puct_c = 1.5);
+
     /// With the weighted evaluator's settling: a leaf still in the turn the
     /// search started in is played past the end of that turn (nothing more
     /// done, the turn ended, the next turn's draw and channel) before it is
