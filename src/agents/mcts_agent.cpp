@@ -7,6 +7,7 @@
 #include "engine/prompt_description.h"
 
 #include "agents/determinizer.h"
+#include "ml/feature_extractor.h"
 #include "openspiel/action_vocab.h"
 #include "openspiel/riftbound_game.h"
 #include "openspiel/riftbound_state.h"
@@ -17,11 +18,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
@@ -358,6 +362,100 @@ public:
             state.ApplyAction(ids[pick]);
         }
     }
+};
+
+// =============================================================================
+// RiftboundNetEvaluator: a value network trained on self-play
+// (python/rbsolver/train_value.py, exported by export_value.py as RBVN v1).
+// It reads the engine's feature vector of a position from one player's view
+// (hidden cards masked) and gives that player's value, tanh(logit / 2). A leaf
+// is scored from both views, (v(P1) - v(P2)) / 2, so neither seat's sampled
+// hand is trusted alone. Leaves are settled first, as for the weighted score.
+// =============================================================================
+class RiftboundNetEvaluator : public RiftboundHeuristicEvaluator {
+public:
+    struct Weights {
+        int dim = 0, hidden = 0;
+        std::vector<float> scale, w1, b1, w2, b2, w3;
+        float b3 = 0;
+    };
+
+    explicit RiftboundNetEvaluator(std::shared_ptr<const Weights> w) : w_(std::move(w)) {}
+
+    /// The weights of an RBVN file, loaded once per path and shared.
+    static std::shared_ptr<const Weights> load(const std::string& path) {
+        static std::mutex m;
+        static std::map<std::string, std::shared_ptr<const Weights>> cache;
+        std::lock_guard<std::mutex> lock(m);
+        if (auto it = cache.find(path); it != cache.end()) return it->second;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::invalid_argument("cannot open value net '" + path + "'");
+        char magic[4];
+        uint32_t version = 0, dim = 0, hidden = 0;
+        f.read(magic, 4);
+        f.read(reinterpret_cast<char*>(&version), 4);
+        f.read(reinterpret_cast<char*>(&dim), 4);
+        f.read(reinterpret_cast<char*>(&hidden), 4);
+        if (!f || std::memcmp(magic, "RBVN", 4) != 0 || version != 1)
+            throw std::invalid_argument("'" + path + "' is not an RBVN v1 value net");
+        if (dim != static_cast<uint32_t>(ml::kStateFeatureDim))
+            throw std::invalid_argument("'" + path + "' has " + std::to_string(dim) +
+                                        " features, the engine " +
+                                        std::to_string(ml::kStateFeatureDim));
+        auto w = std::make_shared<Weights>();
+        w->dim = static_cast<int>(dim);
+        w->hidden = static_cast<int>(hidden);
+        auto read = [&](std::vector<float>& v, size_t n) {
+            v.resize(n);
+            f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(4 * n));
+        };
+        read(w->scale, dim);
+        read(w->w1, size_t(dim) * hidden);
+        read(w->b1, hidden);
+        read(w->w2, size_t(hidden) * hidden);
+        read(w->b2, hidden);
+        read(w->w3, hidden);
+        f.read(reinterpret_cast<char*>(&w->b3), 4);
+        if (!f) throw std::invalid_argument("'" + path + "' is truncated");
+        cache[path] = w;
+        return w;
+    }
+
+    std::vector<double> Evaluate(const ::open_spiel::State& state) override {
+        if (state.IsTerminal()) return state.Returns();
+        const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
+        if (!rb) return {0.0, 0.0};
+        const GameState& s = rb->engineState();
+        const double v = (value(s, PlayerId::Player1) - value(s, PlayerId::Player2)) / 2.0;
+        return {v, -v};
+    }
+
+    /// `player`'s value of the position, in (-1, 1).
+    double value(const GameState& s, PlayerId player) {
+        const Weights& w = *w_;
+        ml::extractStateFeatures(s, player, openspiel::sharedCards().db, features_);
+        h1_.assign(w.b1.begin(), w.b1.end());
+        for (size_t i = 0; i < features_.size(); ++i) {
+            const float x = features_[i];
+            if (x == 0.0f) continue;
+            const float xs = x / w.scale[i];
+            const float* row = &w.w1[i * size_t(w.hidden)];
+            for (int j = 0; j < w.hidden; ++j) h1_[j] += xs * row[j];
+        }
+        for (float& h : h1_) h = std::max(h, 0.0f);
+        double logit = w.b3;
+        for (int k = 0; k < w.hidden; ++k) {
+            const float* row = &w.w2[k * size_t(w.hidden)];
+            float h2 = w.b2[k];
+            for (int j = 0; j < w.hidden; ++j) h2 += row[j] * h1_[j];
+            if (h2 > 0) logit += w.w3[k] * h2;
+        }
+        return std::tanh(logit / 2.0);
+    }
+
+private:
+    std::shared_ptr<const Weights> w_;
+    std::vector<float> features_, h1_;
 };
 
 } // namespace
@@ -1321,6 +1419,12 @@ void IsMctsAgent::setSettlePastTurn(bool on) { impl_->search->setSettlePastTurn(
 void IsMctsAgent::setDeepenToTurnEnd(bool on) { impl_->search->setDeepenToTurnEnd(on); }
 
 void IsMctsAgent::setBestReplyWeight(double w) { impl_->search->setBestReplyWeight(w); }
+
+void IsMctsAgent::setNetEvaluator(const std::string& path, bool settle_leaves) {
+    impl_->search->setEvaluator(
+        std::make_shared<RiftboundNetEvaluator>(RiftboundNetEvaluator::load(path)));
+    impl_->search->setSettleLeaves(settle_leaves);
+}
 
 void IsMctsAgent::setWeightedEvaluator(bool settle_leaves, double hand_weight, double squash) {
     auto e = std::make_shared<RiftboundWeightedEvaluator>();

@@ -176,6 +176,12 @@ public:
     /// Negative: the default.
     void setWeightedEvaluator(bool settle_leaves, double hand_weight = -1, double squash = -1);
 
+    /// Score leaves with a value network trained on self-play (an RBVN file
+    /// from python/rbsolver/export_value.py; loaded once per path and shared),
+    /// settling them first like the weighted score. Throws if the file is
+    /// missing or does not match the engine's feature vector.
+    void setNetEvaluator(const std::string& path, bool settle_leaves = true);
+
     /// Let the search know the opponent's decklist (open-decklist play): the
     /// opponent's unseen cards are drawn from their list minus what has been
     /// seen, instead of from every card their legend allows. Still honest
