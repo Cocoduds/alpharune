@@ -190,6 +190,17 @@ public:
     /// worse, so a node's average sits closer to its best option's value.
     void setExploration(double c);
 
+    /// With the weighted evaluator's settling: a leaf still in the turn the
+    /// search started in is played past the end of that turn (nothing more
+    /// done, the turn ended, the next turn's draw and channel) before it is
+    /// scored. Off by default.
+    void setSettlePastTurn(bool on);
+
+    /// A simulation still in the turn the search started in keeps adding tree
+    /// nodes until that turn is over (at most 30), instead of stopping at its
+    /// first new node. Off by default.
+    void setDeepenToTurnEnd(bool on);
+
     /// Blend weight w in [0, 1] of the best-reply value (default 0: plain
     /// averaging). Each node passes up (1 - w) * the simulation's return +
     /// w * the value of the decider's best option there, each option counted

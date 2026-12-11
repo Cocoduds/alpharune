@@ -326,16 +326,28 @@ public:
     /// player reacts any further: a bias, but the same for every leaf. At
     /// most kMaxSettleSteps actions. In place, not on a clone: a sampled
     /// world cannot be cloned in mid-chain (it refuses to be replayed).
-    static void settle(openspiel::RiftboundState& state) {
+    ///
+    /// `through_turn` >= 0 (settling past the end of the turn): a quiet main
+    /// phase of that turn is not where it stops either; the turn player ends
+    /// the turn there, and settling goes on to the next turn's first quiet
+    /// point (after its draw and channel). So every leaf is scored "if
+    /// nothing more is done this turn", whether or not it reached the end of
+    /// the turn: no play looks good just for putting the opponent's
+    /// start-of-turn gains beyond the search's sight.
+    static void settle(openspiel::RiftboundState& state, int through_turn = -1) {
         for (int step = 0; step < kMaxSettleSteps; ++step) {
-            if (state.IsTerminal() || isQuiet(state)) return;
+            if (state.IsTerminal()) return;
+            const bool in_turn = state.engineState().turn.turn_number == through_turn;
+            const bool quiet = isQuiet(state);
+            if (quiet && (!in_turn || state.decisionPrompt().kind != PromptKind::MainPhase)) return;
             const std::vector<Intent> intents = state.legalIntents();   // a copy
             if (intents.empty()) return;
             const std::vector<int> ids = openspiel::actionIds(intents, state.engineState());
             size_t pick = 0;
             for (size_t i = 0; i < intents.size(); ++i) {
-                if (intents[i].type == IntentType::PassPriority ||
-                    intents[i].type == IntentType::PassFocus) { pick = i; break; }
+                const IntentType t = intents[i].type;
+                if (t == IntentType::PassPriority || t == IntentType::PassFocus ||
+                    (quiet && t == IntentType::EndTurn)) { pick = i; break; }
             }
             state.ApplyAction(ids[pick]);
         }
@@ -656,6 +668,17 @@ public:
     /// (RiftboundWeightedEvaluator::settle). Off by default.
     void setSettleLeaves(bool on) { settle_leaves_ = on; }
 
+    /// With settling: a leaf still in the turn the search started in is
+    /// settled past the end of that turn (settle's `through_turn`).
+    void setSettlePastTurn(bool on) { settle_past_turn_ = on; }
+
+    /// A simulation still in the root's turn does not stop at its first new
+    /// node: it keeps adding nodes (an untried option at each) until the turn
+    /// is over, at most kMaxDeepenSteps more, then settles and scores. So a
+    /// plan of several plays reaches the end of the turn as readily as one
+    /// play does.
+    void setDeepenToTurnEnd(bool on) { deepen_to_turn_end_ = on; }
+
     /// Record the tree of each search for dumpTree (a debugging aid: slower,
     /// off by default). `db` names the cards in the option words.
     void setRecordTree(const CardDB* db) { record_db_ = db; }
@@ -684,6 +707,8 @@ public:
         out.searched = true;
         for (int sim = 0; sim < max_simulations_; ++sim) {
             std::unique_ptr<openspiel::RiftboundState> world = make_world();
+            root_turn_ = world->engineState().turn.turn_number;
+            deepen_steps_ = 0;
             simulateRoot(*world, live_legal);
             ++out.simulations;
         }
@@ -828,16 +853,26 @@ private:
         // std::map nodes: a reference stays valid while deeper simulations
         // insert more.
         Node& node = nodes_[key];
+        bool deepen = false;
         if (node.total_visits == kUnexpanded) {
             node.total_visits = 0;              // stepped out of the tree: expand
-            if (settle_leaves_) {
-                // The world is this simulation's own: settling it in place is safe.
-                if (auto* rb = dynamic_cast<openspiel::RiftboundState*>(&state)) {
-                    RiftboundWeightedEvaluator::settle(*rb);
-                    if (state.IsTerminal()) return state.Returns();
+            // Searching to the end of the turn: still in the root's turn, the
+            // simulation goes on choosing (an untried option at each new
+            // node) instead of stopping at its first new node.
+            deepen = deepen_to_turn_end_ && deepen_steps_ < kMaxDeepenSteps &&
+                     turnOf(state) == root_turn_;
+            if (deepen) {
+                ++deepen_steps_;
+            } else {
+                if (settle_leaves_) {
+                    // The world is this simulation's own: settling it in place is safe.
+                    if (auto* rb = dynamic_cast<openspiel::RiftboundState*>(&state)) {
+                        RiftboundWeightedEvaluator::settle(*rb, settle_past_turn_ ? root_turn_ : -1);
+                        if (state.IsTerminal()) return state.Returns();
+                    }
                 }
+                return evaluator_->Evaluate(state);
             }
-            return evaluator_->Evaluate(state);
         }
 
         ::open_spiel::Action chosen = ::open_spiel::kInvalidAction;
@@ -1024,6 +1059,16 @@ private:
     bool root_player_keys_;
     bool skip_unbranched_ = true;
     bool settle_leaves_ = false;
+    bool settle_past_turn_ = false;
+    bool deepen_to_turn_end_ = false;
+    int root_turn_ = -1;
+    int deepen_steps_ = 0;
+    static constexpr int kMaxDeepenSteps = 30;
+
+    static int turnOf(const ::open_spiel::State& state) {
+        const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
+        return rb ? rb->engineState().turn.turn_number : -1;
+    }
     bool merge_twins_ = true;
     double best_reply_weight_ = 0.0;
     static constexpr int kBestReplyMinVisits = 5;
@@ -1264,6 +1309,10 @@ std::string IsMctsAgent::lastTree(int max_depth, int min_visits) const {
 void IsMctsAgent::setMergeTwins(bool on) { impl_->search->setMergeTwins(on); }
 
 void IsMctsAgent::setExploration(double c) { impl_->search->setExploration(c); }
+
+void IsMctsAgent::setSettlePastTurn(bool on) { impl_->search->setSettlePastTurn(on); }
+
+void IsMctsAgent::setDeepenToTurnEnd(bool on) { impl_->search->setDeepenToTurnEnd(on); }
 
 void IsMctsAgent::setBestReplyWeight(double w) { impl_->search->setBestReplyWeight(w); }
 
