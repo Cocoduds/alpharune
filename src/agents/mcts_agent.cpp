@@ -226,7 +226,9 @@ public:
 //
 // Settling (IsMctsSearch::setSettleLeaves): a leaf in the middle of a chain,
 // showdown or combat is misleading — the Might about to die in combat still
-// counts, the points about to be scored don't yet. With settling on, the
+// counts, the points about to be scored don't yet — and so is one partway
+// through playing a card (its cost or target still to choose: the card has
+// left the hand but is not on the board yet). With settling on, the
 // search plays the leaf's world forward with settle() until it is quiet, and
 // this evaluator scores that.
 class RiftboundWeightedEvaluator : public RiftboundHeuristicEvaluator {
@@ -285,8 +287,20 @@ public:
         return total;
     }
 
-    /// Nothing pending: empty chain, no showdown, no combat staged or running.
-    static bool isQuiet(const GameState& s) {
+    /// Nothing pending: the game is at a top-level decision (main phase,
+    /// mulligan or setup — not partway through playing a card, paying a cost,
+    /// choosing a target or making a move), with an empty chain and no
+    /// showdown or combat staged or running.
+    static bool isQuiet(const openspiel::RiftboundState& state) {
+        switch (state.decisionPrompt().kind) {
+            case PromptKind::MainPhase:
+            case PromptKind::Mulligan:
+            case PromptKind::BattlefieldSetup:
+                break;
+            default:
+                return false;   // something is half done
+        }
+        const GameState& s = state.engineState();
         if (!s.chain.items.empty()) return false;
         if (s.turn.ns_state != NeutralShowdownState::Neutral) return false;
         for (const auto& bf : s.battlefields) {
@@ -298,13 +312,14 @@ public:
 
     /// Plays `state` forward, in place, until it is quiet (or over): both
     /// players pass whenever they may, otherwise take the engine's first
-    /// option (e.g. the default combat damage assignment). It assumes neither
+    /// option (e.g. the default combat damage assignment, the first target
+    /// of a card being played, "move no more units"). It assumes neither
     /// player reacts any further: a bias, but the same for every leaf. At
     /// most kMaxSettleSteps actions. In place, not on a clone: a sampled
     /// world cannot be cloned in mid-chain (it refuses to be replayed).
     static void settle(openspiel::RiftboundState& state) {
         for (int step = 0; step < kMaxSettleSteps; ++step) {
-            if (state.IsTerminal() || isQuiet(state.engineState())) return;
+            if (state.IsTerminal() || isQuiet(state)) return;
             const std::vector<Intent> intents = state.legalIntents();   // a copy
             if (intents.empty()) return;
             const std::vector<int> ids = openspiel::actionIds(intents, state.engineState());
