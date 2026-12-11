@@ -271,9 +271,14 @@ public:
         return kMaxNonTerminal * std::tanh(x);
     }
 
-    /// Total Might of `player`'s units (base and battlefields), plus keyword
-    /// bonuses. Might is taken without the Assault / Shield it gets while
-    /// attacking / defending, so a unit counts the same in and out of combat.
+    /// Total LASTING Might of `player`'s units (base and battlefields), plus
+    /// keyword bonuses. Might is taken without the Assault / Shield it gets
+    /// while attacking / defending, so a unit counts the same in and out of
+    /// combat; and without anything given "this turn" (temporary Might, and
+    /// the temporary part of Shield / Assault), which is gone by the end of
+    /// the turn: a +2 this turn on a unit that does nothing with it is worth
+    /// nothing. A temporary buff that wins a fight this turn still counts, as
+    /// the fight's result (leaves are settled through combat first).
     static double mightScore(const GameState& s, PlayerId player) {
         double total = 0.0;
         for (GameObjectId id : s.allUnitsControlledBy(player)) {
@@ -281,9 +286,12 @@ public:
             int might = u.current_might;
             if (u.combat_designation == CombatDesignation::Attacker) might -= u.assault_value;
             if (u.combat_designation == CombatDesignation::Defender) might -= u.shield_value;
+            might -= u.temp_might_bonus;
+            const int shield = u.shield_value - u.temp_shield_value;
+            const int assault = u.assault_value - u.temp_assault_value;
             total += std::max(might, 0);
-            if (u.isAtBattlefield()) total += kShieldOnBattlefield * u.shield_value;
-            if (u.isAtBase())        total += kAssaultInBase * u.assault_value;
+            if (u.isAtBattlefield()) total += kShieldOnBattlefield * std::max(shield, 0);
+            if (u.isAtBase())        total += kAssaultInBase * std::max(assault, 0);
         }
         return total;
     }
