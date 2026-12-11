@@ -17,7 +17,8 @@
 ///                       both deck orders (a benchmark, never a teacher);
 ///                       leaves scored by RiftboundHeuristicEvaluator (no rollout)
 ///   ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw]
-///         [,deck=guess|known]
+///         [,deck=guess|known][,c=X][,best=W][,twins=merge|keep]
+///         [,turnend=on|off][,deep=on|off][,hand=X][,squash=S]
 ///                     — information-set MCTS: our IsMctsSearch (the ISMCTSBot
 ///                       algorithm, reproducible for a seed), same evaluator
 ///                       (eval=weighted: RiftboundWeightedEvaluator, leaves
@@ -195,6 +196,13 @@ struct AgentSpec {
     bool weighted = false;        // ismcts: eval=weighted / weighted-raw (weighted position score)
     bool settle = true;           // ismcts: eval=weighted-raw turns off leaf settling
     bool knows_deck = false;      // ismcts: deck=known (knows the opponent's decklist)
+    double exploration = -1;      // ismcts: c=X, the search's exploration constant (-1: default 2.0)
+    double best_reply = 0;        // ismcts: best=W, best-reply blend weight (0: plain averaging)
+    bool merge_twins = true;      // ismcts: twins=keep searches identical options separately
+    bool turn_end = false;        // ismcts: turnend=on, settle leaves past the end of the turn
+    bool deep = false;            // ismcts: deep=on, search to the end of the turn (implies turnend)
+    double hand_weight = -1;      // ismcts eval=weighted: hand=X, score of a card in hand (-1: 0.05)
+    double squash = -1;           // ismcts eval=weighted: squash=S, divisor before tanh (-1: 1)
     double pass = kDefaultPassProbability;   // random-player: how often it passes when it could act
 };
 
@@ -219,8 +227,10 @@ AgentSpec parseAgentSpec(const std::string& s) {
     if (colon != std::string::npos) {
         auto rest = s.substr(colon + 1);
         // key=value pairs separated by commas: sims=N, and for ismcts
-        // world=sampled|perfect, eval=score|weighted|weighted-raw and
-        // deck=guess|known. One branch per option; anything else is refused.
+        // world=sampled|perfect, eval=score|weighted|weighted-raw,
+        // deck=guess|known, c=X, best=W, twins=merge|keep, turnend=on|off,
+        // deep=on|off, hand=X and squash=S. One branch per option; anything
+        // else is refused.
         size_t i = 0;
         while (i < rest.size()) {
             // Cut out one option, e.g. "sims=100", and move the cursor past it.
@@ -236,6 +246,22 @@ AgentSpec parseAgentSpec(const std::string& s) {
                                          "' needs a value (key=value).");
             const std::string key = option.substr(0, eq);
             const std::string val = option.substr(eq + 1);
+            // A number option's value: the whole of it must be a number.
+            auto number = [&]() {
+                size_t used = 0;
+                double x = 0;
+                try { x = std::stod(val, &used); } catch (const std::exception&) { used = 0; }
+                if (used == 0 || used != val.size())
+                    throw std::runtime_error("Agent spec '" + s + "': " + key +
+                                             " must be a number, got '" + val + "'.");
+                return x;
+            };
+            auto onOff = [&]() {
+                if (val == "on") return true;
+                if (val == "off") return false;
+                throw std::runtime_error("Agent spec '" + s + "': " + key +
+                                         " must be on or off, got '" + val + "'.");
+            };
 
             if (search && key == "sims") {
                 size_t used = 0;
@@ -260,12 +286,30 @@ AgentSpec parseAgentSpec(const std::string& s) {
                 else if (val == "guess") out.knows_deck = false;
                 else throw std::runtime_error("Agent spec '" + s +
                                               "': deck must be known or guess, got '" + val + "'.");
+            } else if (out.kind == "ismcts" && key == "c") {
+                out.exploration = number();
+            } else if (out.kind == "ismcts" && key == "best") {
+                out.best_reply = number();
+            } else if (out.kind == "ismcts" && key == "twins") {
+                if (val == "merge") out.merge_twins = true;
+                else if (val == "keep") out.merge_twins = false;
+                else throw std::runtime_error("Agent spec '" + s +
+                                              "': twins must be merge or keep, got '" + val + "'.");
+            } else if (out.kind == "ismcts" && key == "turnend") {
+                out.turn_end = onOff();
+            } else if (out.kind == "ismcts" && key == "deep") {
+                out.deep = onOff();
+            } else if (out.kind == "ismcts" && key == "hand") {
+                out.hand_weight = number();
+            } else if (out.kind == "ismcts" && key == "squash") {
+                out.squash = number();
             } else {
                 throw std::runtime_error(
                     "Agent spec '" + s + "': unrecognised option '" + option + "'." +
                     (out.kind == "ismcts"
-                         ? " Expected sims=N, world=sampled|perfect, eval=score|weighted|weighted-raw"
-                           " or deck=guess|known."
+                         ? " Expected sims=N, world=sampled|perfect, eval=score|weighted|weighted-raw,"
+                           " deck=guess|known, c=X, best=W, twins=merge|keep, turnend=on|off,"
+                           " deep=on|off, hand=X or squash=S."
                          : search ? " Expected sims=N." : " '" + out.kind + "' takes no options."));
             }
         }
@@ -318,8 +362,13 @@ std::unique_ptr<AgentInterface> buildAgent(const AgentSpec& spec,
             spec.perfect_world ? IsMctsAgent::WorldModel::Perfect
                                : IsMctsAgent::WorldModel::Sampled,
             format);
-        if (spec.weighted) agent->setWeightedEvaluator(spec.settle);
+        if (spec.weighted) agent->setWeightedEvaluator(spec.settle, spec.hand_weight, spec.squash);
         if (spec.knows_deck) agent->setKnowsOpponentDecklist(true);
+        if (spec.exploration > 0) agent->setExploration(spec.exploration);
+        if (spec.best_reply > 0) agent->setBestReplyWeight(spec.best_reply);
+        if (!spec.merge_twins) agent->setMergeTwins(false);
+        if (spec.turn_end || spec.deep) agent->setSettlePastTurn(true);
+        if (spec.deep) agent->setDeepenToTurnEnd(true);
         return agent;
     }
     throw std::runtime_error("Unsupported agent spec '" + spec.raw + "'");
@@ -384,13 +433,26 @@ int main(int argc, char* argv[]) {
         "                    one, so the cost per decision does not grow\n"
         "                    with the length of the game.\n"
         "  ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw]\n"
-        "        [,deck=guess|known]\n"
+        "        [,deck=guess|known][,c=X][,best=W][,twins=merge|keep]\n"
+        "        [,turnend=on|off][,deep=on|off][,hand=X][,squash=S]\n"
         "                    eval=weighted scores positions by Might, points,\n"
         "                    hand and runes (settling mid-combat / mid-play\n"
         "                    positions first; weighted-raw does not settle);\n"
         "                    the default, score, is score difference only.\n"
         "                    deck=known: it knows the opponent's decklist\n"
         "                    (not where each card is); default guess.\n"
+        "                    c=X: exploration constant (default 2.0; lower\n"
+        "                    tries weaker-looking options less).\n"
+        "                    best=W: blend W of the decider's best reply into\n"
+        "                    each node's value (default 0: plain average).\n"
+        "                    twins=keep: search identical options (two copies\n"
+        "                    of a card) separately; default merge.\n"
+        "                    turnend=on: score a leaf only after the current\n"
+        "                    turn has ended (eval=weighted). deep=on: also keep\n"
+        "                    searching to the end of the turn (implies turnend).\n"
+        "                    hand=X: score of a card in hand (default 0.05);\n"
+        "                    squash=S: gentler curve for S > 1 (default 1);\n"
+        "                    both with eval=weighted.\n"
         "                    Information-set MCTS: the engine's own search\n"
         "                    (the algorithm of OpenSpiel's ISMCTSBot, made\n"
         "                    reproducible for a fixed seed), same N and\n"
@@ -431,11 +493,13 @@ int main(int argc, char* argv[]) {
         ("agent1", po::value<std::string>()->default_value("random"),
          "Player 1 agent spec (see top of --help for full descriptions). "
          "One of: random | random-player[:pass=P] | human | mcts:sims=N | "
-         "ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw][,deck=guess|known]")
+         "ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw][,deck=guess|known]"
+         "[,c=X][,best=W][,twins=merge|keep][,turnend=on|off][,deep=on|off][,hand=X][,squash=S]")
         ("agent2", po::value<std::string>()->default_value("random"),
          "Player 2 agent spec (see top of --help for full descriptions). "
          "One of: random | random-player[:pass=P] | human | mcts:sims=N | "
-         "ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw][,deck=guess|known]")
+         "ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw][,deck=guess|known]"
+         "[,c=X][,best=W][,twins=merge|keep][,turnend=on|off][,deep=on|off][,hand=X][,squash=S]")
         ("web", po::value<std::string>()->default_value("auto"),
          "Web UI mode: auto (default — ON if any seat is human, else OFF), "
          "on (force ON: with no human seat this is spectator mode), off. "

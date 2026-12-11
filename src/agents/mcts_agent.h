@@ -170,8 +170,11 @@ public:
     /// Score leaves with RiftboundWeightedEvaluator (Might, points, hand and
     /// runes, each as a difference) instead of the score-only heuristic.
     /// `settle_leaves`: first play a leaf in mid-chain / showdown / combat
-    /// forward, both players passing, until it is quiet.
-    void setWeightedEvaluator(bool settle_leaves);
+    /// forward, both players passing, until it is quiet. `hand_weight`: the
+    /// score of a card in hand (default 0.05); `squash`: the weighted sum is
+    /// divided by it before tanh (default 1; above 1 is a gentler curve).
+    /// Negative: the default.
+    void setWeightedEvaluator(bool settle_leaves, double hand_weight = -1, double squash = -1);
 
     /// Let the search know the opponent's decklist (open-decklist play): the
     /// opponent's unseen cards are drawn from their list minus what has been

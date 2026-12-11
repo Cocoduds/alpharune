@@ -257,8 +257,14 @@ public:
         return {v, -v};
     }
 
+    /// Tuning without a rebuild (rbsim's :hand=X and :squash=S): the weight of
+    /// a card in hand, and a divisor of the weighted sum before tanh (above 1:
+    /// a gentler curve, so differences between lopsided positions stay visible).
+    double hand_weight = kWeightHand;
+    double squash = 1.0;
+
     /// Player 1's value of a (non-terminal) position, in (-0.9, +0.9).
-    static double score(const GameState& s) {
+    double score(const GameState& s) const {
         const auto& p1 = s.player(PlayerId::Player1);
         const auto& p2 = s.player(PlayerId::Player2);
         const double might  = mightScore(s, PlayerId::Player1) - mightScore(s, PlayerId::Player2);
@@ -267,8 +273,8 @@ public:
         const double runes  = static_cast<double>(s.runesInBase(PlayerId::Player1).size()) -
                               static_cast<double>(s.runesInBase(PlayerId::Player2).size());
         const double x = kWeightMight * might + kWeightPoints * points +
-                         kWeightHand * hand + kWeightRunes * runes;
-        return kMaxNonTerminal * std::tanh(x);
+                         hand_weight * hand + kWeightRunes * runes;
+        return kMaxNonTerminal * std::tanh(x / squash);
     }
 
     /// Total LASTING Might of `player`'s units (base and battlefields), plus
@@ -1316,8 +1322,11 @@ void IsMctsAgent::setDeepenToTurnEnd(bool on) { impl_->search->setDeepenToTurnEn
 
 void IsMctsAgent::setBestReplyWeight(double w) { impl_->search->setBestReplyWeight(w); }
 
-void IsMctsAgent::setWeightedEvaluator(bool settle_leaves) {
-    impl_->search->setEvaluator(std::make_shared<RiftboundWeightedEvaluator>());
+void IsMctsAgent::setWeightedEvaluator(bool settle_leaves, double hand_weight, double squash) {
+    auto e = std::make_shared<RiftboundWeightedEvaluator>();
+    if (hand_weight >= 0) e->hand_weight = hand_weight;
+    if (squash > 0) e->squash = squash;
+    impl_->search->setEvaluator(e);
     impl_->search->setSettleLeaves(settle_leaves);
 }
 
