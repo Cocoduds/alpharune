@@ -382,6 +382,12 @@ public:
 
     explicit RiftboundNetEvaluator(std::shared_ptr<const Weights> w) : w_(std::move(w)) {}
 
+    /// Blend: value = net_weight * net + (1 - net_weight) * `score`'s value.
+    void blendWith(std::shared_ptr<RiftboundWeightedEvaluator> score, double net_weight) {
+        score_ = std::move(score);
+        net_weight_ = net_weight;
+    }
+
     /// The weights of an RBVN file, loaded once per path and shared.
     static std::shared_ptr<const Weights> load(const std::string& path) {
         static std::mutex m;
@@ -426,7 +432,8 @@ public:
         const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
         if (!rb) return {0.0, 0.0};
         const GameState& s = rb->engineState();
-        const double v = (value(s, PlayerId::Player1) - value(s, PlayerId::Player2)) / 2.0;
+        double v = (value(s, PlayerId::Player1) - value(s, PlayerId::Player2)) / 2.0;
+        if (score_) v = net_weight_ * v + (1.0 - net_weight_) * score_->score(s);
         return {v, -v};
     }
 
@@ -455,6 +462,8 @@ public:
 
 private:
     std::shared_ptr<const Weights> w_;
+    std::shared_ptr<RiftboundWeightedEvaluator> score_;
+    double net_weight_ = 1.0;
     std::vector<float> features_, h1_;
 };
 
@@ -1420,9 +1429,16 @@ void IsMctsAgent::setDeepenToTurnEnd(bool on) { impl_->search->setDeepenToTurnEn
 
 void IsMctsAgent::setBestReplyWeight(double w) { impl_->search->setBestReplyWeight(w); }
 
-void IsMctsAgent::setNetEvaluator(const std::string& path, bool settle_leaves) {
-    impl_->search->setEvaluator(
-        std::make_shared<RiftboundNetEvaluator>(RiftboundNetEvaluator::load(path)));
+void IsMctsAgent::setNetEvaluator(const std::string& path, bool settle_leaves, double net_weight,
+                                  double hand_weight, double squash) {
+    auto e = std::make_shared<RiftboundNetEvaluator>(RiftboundNetEvaluator::load(path));
+    if (net_weight >= 0 && net_weight < 1) {
+        auto score = std::make_shared<RiftboundWeightedEvaluator>();
+        if (hand_weight >= 0) score->hand_weight = hand_weight;
+        if (squash > 0) score->squash = squash;
+        e->blendWith(score, net_weight);
+    }
+    impl_->search->setEvaluator(e);
     impl_->search->setSettleLeaves(settle_leaves);
 }
 

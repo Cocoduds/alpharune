@@ -18,7 +18,7 @@
 ///                       leaves scored by RiftboundHeuristicEvaluator (no rollout)
 ///   ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw]
 ///         [,deck=guess|known][,c=X][,best=W][,twins=merge|keep]
-///         [,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH]
+///         [,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH][,blend=W]
 ///                     — information-set MCTS: our IsMctsSearch (the ISMCTSBot
 ///                       algorithm, reproducible for a seed), same evaluator
 ///                       (eval=weighted: RiftboundWeightedEvaluator, leaves
@@ -204,6 +204,7 @@ struct AgentSpec {
     double hand_weight = -1;      // ismcts eval=weighted: hand=X, score of a card in hand (-1: 0.05)
     double squash = -1;           // ismcts eval=weighted: squash=S, divisor before tanh (-1: 1)
     std::string net;              // ismcts: net=PATH, score leaves with a value net (RBVN file)
+    double blend = 1.0;           // ismcts: blend=W, W * net + (1 - W) * weighted score
     double pass = kDefaultPassProbability;   // random-player: how often it passes when it could act
 };
 
@@ -304,6 +305,10 @@ AgentSpec parseAgentSpec(const std::string& s) {
                 out.hand_weight = number();
             } else if (out.kind == "ismcts" && key == "squash") {
                 out.squash = number();
+            } else if (out.kind == "ismcts" && key == "blend") {
+                out.blend = number();
+                if (out.blend < 0 || out.blend > 1)
+                    throw std::runtime_error("Agent spec '" + s + "': blend must be between 0 and 1.");
             } else if (out.kind == "ismcts" && key == "net") {
                 if (val.empty()) throw std::runtime_error("Agent spec '" + s + "': net needs a file.");
                 out.net = val;
@@ -313,7 +318,7 @@ AgentSpec parseAgentSpec(const std::string& s) {
                     (out.kind == "ismcts"
                          ? " Expected sims=N, world=sampled|perfect, eval=score|weighted|weighted-raw,"
                            " deck=guess|known, c=X, best=W, twins=merge|keep, turnend=on|off,"
-                           " deep=on|off, hand=X, squash=S or net=PATH."
+                           " deep=on|off, hand=X, squash=S, net=PATH or blend=W."
                          : search ? " Expected sims=N." : " '" + out.kind + "' takes no options."));
             }
         }
@@ -373,7 +378,8 @@ std::unique_ptr<AgentInterface> buildAgent(const AgentSpec& spec,
         if (!spec.merge_twins) agent->setMergeTwins(false);
         if (spec.turn_end || spec.deep) agent->setSettlePastTurn(true);
         if (spec.deep) agent->setDeepenToTurnEnd(true);
-        if (!spec.net.empty()) agent->setNetEvaluator(spec.net);
+        if (!spec.net.empty())
+            agent->setNetEvaluator(spec.net, true, spec.blend, spec.hand_weight, spec.squash);
         return agent;
     }
     throw std::runtime_error("Unsupported agent spec '" + spec.raw + "'");
@@ -439,7 +445,7 @@ int main(int argc, char* argv[]) {
         "                    with the length of the game.\n"
         "  ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw]\n"
         "        [,deck=guess|known][,c=X][,best=W][,twins=merge|keep]\n"
-        "        [,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH]\n"
+        "        [,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH][,blend=W]\n"
         "                    eval=weighted scores positions by Might, points,\n"
         "                    hand and runes (settling mid-combat / mid-play\n"
         "                    positions first; weighted-raw does not settle);\n"
@@ -461,6 +467,8 @@ int main(int argc, char* argv[]) {
         "                    net=PATH: score positions with a trained value\n"
         "                    net (an .rbvn file from python/rbsolver/\n"
         "                    export_value.py) instead; settles like weighted.\n"
+        "                    blend=W (with net): W * net + (1 - W) * the\n"
+        "                    weighted score (hand / squash apply to it).\n"
         "                    Information-set MCTS: the engine's own search\n"
         "                    (the algorithm of OpenSpiel's ISMCTSBot, made\n"
         "                    reproducible for a fixed seed), same N and\n"
@@ -502,12 +510,12 @@ int main(int argc, char* argv[]) {
          "Player 1 agent spec (see top of --help for full descriptions). "
          "One of: random | random-player[:pass=P] | human | mcts:sims=N | "
          "ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw][,deck=guess|known]"
-         "[,c=X][,best=W][,twins=merge|keep][,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH]")
+         "[,c=X][,best=W][,twins=merge|keep][,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH][,blend=W]")
         ("agent2", po::value<std::string>()->default_value("random"),
          "Player 2 agent spec (see top of --help for full descriptions). "
          "One of: random | random-player[:pass=P] | human | mcts:sims=N | "
          "ismcts:sims=N[,world=sampled|perfect][,eval=score|weighted|weighted-raw][,deck=guess|known]"
-         "[,c=X][,best=W][,twins=merge|keep][,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH]")
+         "[,c=X][,best=W][,twins=merge|keep][,turnend=on|off][,deep=on|off][,hand=X][,squash=S][,net=PATH][,blend=W]")
         ("web", po::value<std::string>()->default_value("auto"),
          "Web UI mode: auto (default — ON if any seat is human, else OFF), "
          "on (force ON: with no human seat this is spectator mode), off. "

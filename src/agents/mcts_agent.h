@@ -179,8 +179,12 @@ public:
     /// Score leaves with a value network trained on self-play (an RBVN file
     /// from python/rbsolver/export_value.py; loaded once per path and shared),
     /// settling them first like the weighted score. Throws if the file is
-    /// missing or does not match the engine's feature vector.
-    void setNetEvaluator(const std::string& path, bool settle_leaves = true);
+    /// missing or does not match the engine's feature vector. `net_weight`
+    /// in [0, 1): blend net_weight * net + (1 - net_weight) * the weighted
+    /// score (with `hand_weight` / `squash` as in setWeightedEvaluator);
+    /// otherwise the net alone.
+    void setNetEvaluator(const std::string& path, bool settle_leaves = true,
+                         double net_weight = 1.0, double hand_weight = -1, double squash = -1);
 
     /// Let the search know the opponent's decklist (open-decklist play): the
     /// opponent's unseen cards are drawn from their list minus what has been
