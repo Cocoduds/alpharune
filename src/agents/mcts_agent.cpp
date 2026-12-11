@@ -642,6 +642,12 @@ public:
     void setEvaluator(std::shared_ptr<::open_spiel::algorithms::Evaluator> evaluator) {
         evaluator_ = std::move(evaluator);
     }
+    /// The exploration constant of the tree policy (UCT's c).
+    void setExploration(double c) { uct_c_ = c; }
+
+    /// Best-reply blend (0 = plain averaging, the default): see blendBestReply.
+    void setBestReplyWeight(double w) { best_reply_weight_ = w; }
+
     /// Offer one option per group of identical ones (see distinctActions).
     /// On by default.
     void setMergeTwins(bool on) { merge_twins_ = on; }
@@ -716,6 +722,10 @@ private:
     };
     struct Node {
         std::map<::open_spiel::Action, Child> children;   // ordered: see the class comment
+        /// Per option: in how many of this node's visits it was legal (only
+        /// counted while the best-reply blend is on). An option the decider
+        /// always has (pass) has availability 1.
+        std::map<::open_spiel::Action, int> available;
         int total_visits = kUnexpanded;
     };
     static constexpr int kUnexpanded = -1;
@@ -851,12 +861,55 @@ private:
         // (node, action) can come up again inside this simulation.
         node.total_visits++;
         node.children[chosen].visits++;
+        if (best_reply_weight_ > 0)
+            for (::open_spiel::Action a : legal) node.available[a]++;
 
         state.ApplyAction(chosen);
         pending_edge_ = {key, chosen};
         std::vector<double> returns = simulate(state);
         node.children[chosen].return_sum += returns[player];
+        if (best_reply_weight_ > 0) blendBestReply(node, player, returns);
         return returns;
+    }
+
+    /// The value of `node` to its decider if the decider takes the best option
+    /// it has in the world: options from best to worst (mean return, only
+    /// those with kBestReplyMinVisits visits or more), each counted with the
+    /// chance it is available and no better one is. An option available in
+    /// every visit (pass) ends the chain. nullopt while no option qualifies.
+    std::optional<double> bestReplyValue(const Node& node) const {
+        std::vector<std::pair<double, double>> opts;   // (mean, availability)
+        for (const auto& [a, c] : node.children) {
+            if (c.visits < kBestReplyMinVisits) continue;
+            const auto it = node.available.find(a);
+            const int avail = it == node.available.end() ? 0 : it->second;
+            const double p = std::min(1.0, double(avail) / std::max(node.total_visits, 1));
+            opts.push_back({c.return_sum / c.visits, p});
+        }
+        if (opts.empty()) return std::nullopt;
+        std::sort(opts.begin(), opts.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        double value = 0.0, none_better = 1.0;
+        for (const auto& [mean, p] : opts) {
+            value += none_better * p * mean;
+            none_better *= (1.0 - p);
+            if (none_better <= 0.0) break;
+        }
+        // Worlds where no qualifying option was available: renormalise.
+        if (none_better >= 1.0) return std::nullopt;
+        return value / (1.0 - none_better);
+    }
+
+    /// Pass up (1 - w) * this simulation's return + w * the node's best-reply
+    /// value, so a parent's average leans toward what the decider here would
+    /// really do instead of every option it was made to try.
+    void blendBestReply(const Node& node, ::open_spiel::Player player,
+                        std::vector<double>& returns) const {
+        const std::optional<double> best = bestReplyValue(node);
+        if (!best || returns.size() != 2) return;
+        const double w = best_reply_weight_;
+        const double mine = (1.0 - w) * returns[player] + w * *best;
+        returns[player] = mine;
+        returns[1 - player] = -mine;   // two players, zero sum
     }
 
     ::open_spiel::Action selectUct(const Node& node,
@@ -972,6 +1025,8 @@ private:
     bool skip_unbranched_ = true;
     bool settle_leaves_ = false;
     bool merge_twins_ = true;
+    double best_reply_weight_ = 0.0;
+    static constexpr int kBestReplyMinVisits = 5;
     ::open_spiel::Player root_player_ = 0;
     std::map<Key, Node> nodes_;
     std::map<int, Child> root_;   // by index into the live legal list
@@ -1207,6 +1262,10 @@ std::string IsMctsAgent::lastTree(int max_depth, int min_visits) const {
 }
 
 void IsMctsAgent::setMergeTwins(bool on) { impl_->search->setMergeTwins(on); }
+
+void IsMctsAgent::setExploration(double c) { impl_->search->setExploration(c); }
+
+void IsMctsAgent::setBestReplyWeight(double w) { impl_->search->setBestReplyWeight(w); }
 
 void IsMctsAgent::setWeightedEvaluator(bool settle_leaves) {
     impl_->search->setEvaluator(std::make_shared<RiftboundWeightedEvaluator>());

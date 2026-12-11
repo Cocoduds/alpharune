@@ -185,6 +185,18 @@ public:
     /// separately, as before.
     void setMergeTwins(bool on);
 
+    /// The exploration constant of the search's tree policy (UCT's c; default
+    /// 2.0, values in [-1, 1]). Lower: fewer visits to options that look
+    /// worse, so a node's average sits closer to its best option's value.
+    void setExploration(double c);
+
+    /// Blend weight w in [0, 1] of the best-reply value (default 0: plain
+    /// averaging). Each node passes up (1 - w) * the simulation's return +
+    /// w * the value of the decider's best option there, each option counted
+    /// with how often it was available (an option it always has, like pass,
+    /// caps the chain): an opponent who has an option is assumed to take it.
+    void setBestReplyWeight(double w);
+
     /// Debugging: record each search's tree (slower; off by default) so that
     /// lastTree() can print it — the options, visits and values of every
     /// node, and what was played through between them. Nothing is written
