@@ -4,6 +4,7 @@
 #include "core/intent.h"
 #include "core/game_object.h"
 #include "engine/game_engine.h"  // StepResult / StepKind
+#include "engine/prompt_description.h"
 
 #include "agents/determinizer.h"
 #include "openspiel/action_vocab.h"
@@ -621,11 +622,30 @@ public:
     /// (RiftboundWeightedEvaluator::settle). Off by default.
     void setSettleLeaves(bool on) { settle_leaves_ = on; }
 
+    /// Record the tree of each search for dumpTree (a debugging aid: slower,
+    /// off by default). `db` names the cards in the option words.
+    void setRecordTree(const CardDB* db) { record_db_ = db; }
+
+    /// The last search's tree as indented text, `max_depth` decisions deep,
+    /// options with fewer than `min_visits` visits left out. Each node is
+    /// described from its decider's view in the world that first reached it
+    /// (a sampled world: the opponent's cards there are guesses). Values are
+    /// the mean return for the player deciding at that node.
+    std::string dumpTree(int max_depth, int min_visits) const {
+        std::ostringstream o;
+        if (!record_db_) return "tree not recorded\n";
+        o << describe(kRootKey) << "  (" << totalVisits(root_) << " visits)\n";
+        printChildren(o, kRootKey, root_, 1, max_depth, min_visits, "");
+        return o.str();
+    }
+
     /// Search the decision whose options are `live_legal`, one world per
     /// simulation from `make_world`.
     SearchSummary step(const WorldMaker& make_world, const std::vector<Intent>& live_legal) {
         nodes_.clear();
         root_.clear();
+        info_.clear();
+        edges_.clear();
         SearchSummary out;
         out.searched = true;
         for (int sim = 0; sim < max_simulations_; ++sim) {
@@ -697,6 +717,17 @@ private:
             }
         }
         if (offered.empty()) return;
+        if (record_db_) {
+            NodeInfo& info = info_[kRootKey];
+            if (info.header.empty()) info.header = headerOf(world);
+            const PromptDescription d = describePrompt(world.engineState(), world.decisionPrompt(),
+                                                       intents, seatOf(player), *record_db_);
+            for (const auto& [index, action] : offered) {
+                if (info.labels.count(index)) continue;
+                for (const auto& opt : d.options)
+                    if (opt.action_id == action) { info.labels[index] = opt.text; break; }
+            }
+        }
 
         int chosen = -1;
         bool untried = false;
@@ -730,19 +761,24 @@ private:
         }
         root_[chosen].visits++;
         world.ApplyAction(offered[chosen]);
+        pending_edge_ = {kRootKey, chosen};
         const std::vector<double> returns = simulate(world);
         root_[chosen].return_sum += returns[player];
     }
 
     std::vector<double> simulate(::open_spiel::State& state) {
-        if (skip_unbranched_) playUnbranched(state);
+        std::map<std::string, int> auto_played;
+        if (skip_unbranched_) playUnbranched(state, record_db_ ? &auto_played : nullptr);
+        if (record_db_) recordEdge(state, auto_played);
         if (state.IsTerminal()) return state.Returns();
 
         const std::vector<::open_spiel::Action> legal = state.LegalActions();
         const ::open_spiel::Player player = state.CurrentPlayer();
+        const Key key = keyOf(state);
+        if (record_db_) recordNode(key, state, legal);
         // std::map nodes: a reference stays valid while deeper simulations
         // insert more.
-        Node& node = nodes_[keyOf(state)];
+        Node& node = nodes_[key];
         if (node.total_visits == kUnexpanded) {
             node.total_visits = 0;              // stepped out of the tree: expand
             if (settle_leaves_) {
@@ -778,6 +814,7 @@ private:
         node.children[chosen].visits++;
 
         state.ApplyAction(chosen);
+        pending_edge_ = {key, chosen};
         std::vector<double> returns = simulate(state);
         node.children[chosen].return_sum += returns[player];
         return returns;
@@ -809,10 +846,13 @@ private:
     /// it would take the runes in). Each would otherwise cost a tree node and
     /// end a simulation at a leaf that differs from its parent in nothing the
     /// evaluator reads.
-    void playUnbranched(::open_spiel::State& state) {
+    /// `played`, when given, counts what was played through, by prompt kind.
+    void playUnbranched(::open_spiel::State& state, std::map<std::string, int>* played = nullptr) {
         auto* rb = dynamic_cast<openspiel::RiftboundState*>(&state);
         while (!state.IsTerminal()) {
             const std::vector<::open_spiel::Action> legal = state.LegalActions();
+            if (played && rb && (legal.size() == 1 || isRunePayment(rb->decisionPrompt())))
+                ++(*played)[toString(rb->decisionPrompt().kind)];
             if (legal.size() == 1) {
                 state.ApplyAction(legal.front());
                 continue;
@@ -837,6 +877,113 @@ private:
     ::open_spiel::Player root_player_ = 0;
     std::map<Key, Node> nodes_;
     std::map<int, Child> root_;   // by index into the live legal list
+
+    // ── Tree recording (setRecordTree / dumpTree) ──
+    // Root options are keyed by live index, other nodes' by action id.
+    struct NodeInfo {
+        std::string header;                                  // "P1 MainPhase: ..."
+        std::map<::open_spiel::Action, std::string> labels;  // option words
+    };
+    struct Edge {
+        std::map<Key, int> next;                  // the node reached, how often
+        std::map<std::string, int> auto_played;   // decisions played through on the way
+    };
+    inline static const Key kRootKey{-100, "root"};
+    inline static const Key kTerminalKey{-200, "game over"};
+    const CardDB* record_db_ = nullptr;
+    std::map<Key, NodeInfo> info_;
+    std::map<std::pair<Key, ::open_spiel::Action>, Edge> edges_;
+    std::pair<Key, ::open_spiel::Action> pending_edge_{kRootKey, -1};
+
+    static PlayerId seatOf(::open_spiel::Player p) {
+        return p == 0 ? PlayerId::Player1 : PlayerId::Player2;
+    }
+    static std::string headerOf(const openspiel::RiftboundState& rb) {
+        const ::open_spiel::Player p = rb.CurrentPlayer();
+        std::string h = "P" + std::to_string(p + 1) + " " + toString(rb.decisionPrompt().kind);
+        const std::string& q = rb.decisionPrompt().question;
+        if (!q.empty()) h += ": " + q;
+        return h;
+    }
+    void recordNode(const Key& key, const ::open_spiel::State& state,
+                    const std::vector<::open_spiel::Action>& legal) {
+        const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
+        if (!rb) return;
+        NodeInfo& info = info_[key];
+        if (info.header.empty()) info.header = headerOf(*rb);
+        bool missing = false;
+        for (auto a : legal) if (!info.labels.count(a)) { missing = true; break; }
+        if (!missing) return;
+        const PromptDescription d = describePrompt(rb->engineState(), rb->decisionPrompt(),
+                                                   rb->legalIntents(), seatOf(state.CurrentPlayer()),
+                                                   *record_db_);
+        for (const auto& opt : d.options)
+            if (!info.labels.count(opt.action_id)) info.labels[opt.action_id] = opt.text;
+    }
+    void recordEdge(const ::open_spiel::State& state, const std::map<std::string, int>& auto_played) {
+        if (pending_edge_.second < 0) return;
+        Edge& e = edges_[pending_edge_];
+        ++e.next[state.IsTerminal() ? kTerminalKey : keyOf(state)];
+        for (const auto& [kind, n] : auto_played) e.auto_played[kind] += n;
+        pending_edge_.second = -1;
+    }
+
+    static int totalVisits(const std::map<int, Child>& m) {
+        int t = 0;
+        for (const auto& [i, c] : m) t += c.visits;
+        return t;
+    }
+    std::string describe(const Key& key) const {
+        if (key == kTerminalKey) return "(game over)";
+        auto it = info_.find(key);
+        return it == info_.end() ? "?" : it->second.header;
+    }
+    std::string labelOf(const Key& key, ::open_spiel::Action a) const {
+        auto it = info_.find(key);
+        if (it != info_.end()) {
+            auto l = it->second.labels.find(a);
+            if (l != it->second.labels.end() && !l->second.empty()) return l->second;
+        }
+        return "action " + std::to_string(a);
+    }
+    template <class Children>
+    void printChildren(std::ostringstream& o, const Key& key, const Children& children, int depth,
+                       int max_depth, int min_visits, const std::string& indent) const {
+        std::vector<std::pair<::open_spiel::Action, Child>> sorted(children.begin(), children.end());
+        std::stable_sort(sorted.begin(), sorted.end(),
+                         [](const auto& a, const auto& b) { return a.second.visits > b.second.visits; });
+        int hidden = 0;
+        for (const auto& [a, c] : sorted) {
+            if (c.visits < min_visits) { ++hidden; continue; }
+            char val[32];
+            std::snprintf(val, sizeof val, "%+.3f", c.visits ? c.return_sum / c.visits : 0.0);
+            o << indent << "- " << labelOf(key, a) << "   [" << c.visits << " visits, value "
+              << val << "]\n";
+            auto e = edges_.find({key, a});
+            if (e == edges_.end()) continue;
+            if (!e->second.auto_played.empty()) {
+                o << indent << "    (played through:";
+                for (const auto& [kind, n] : e->second.auto_played) o << " " << n << "x " << kind;
+                o << ")\n";
+            }
+            if (depth >= max_depth) continue;
+            int reached = 0;
+            for (const auto& [k, n] : e->second.next) reached += n;
+            for (const auto& [next, n] : e->second.next) {
+                o << indent << "    > " << describe(next);
+                if (e->second.next.size() > 1) o << "  (" << n << " of " << reached << " sims)";
+                auto node = nodes_.find(next);
+                const bool leaf = next != kTerminalKey &&
+                                  (node == nodes_.end() || node->second.children.empty());
+                if (leaf) o << "  (leaf: scored here)";
+                o << "\n";
+                if (!leaf && next != kTerminalKey)
+                    printChildren(o, next, node->second.children, depth + 1, max_depth, min_visits,
+                                  indent + "      ");
+            }
+        }
+        if (hidden) o << indent << "- (" << hidden << " more with < " << min_visits << " visits)\n";
+    }
 };
 
 } // namespace
@@ -950,6 +1097,15 @@ void IsMctsAgent::setKnowsOpponentDecklist(bool on) {
         }
         impl_->sampler->setKnownDecklist(p, std::move(main_deck), std::move(runes));
     }
+}
+
+void IsMctsAgent::setRecordTree(bool on) {
+    impl_->search->setRecordTree(
+        on ? &static_cast<const openspiel::RiftboundGame&>(*impl_->game).cardDb() : nullptr);
+}
+
+std::string IsMctsAgent::lastTree(int max_depth, int min_visits) const {
+    return impl_->search->dumpTree(max_depth, min_visits);
 }
 
 void IsMctsAgent::setWeightedEvaluator(bool settle_leaves) {

@@ -179,6 +179,13 @@ public:
     /// about which card is where (WorldSampler::setKnownDecklist).
     void setKnowsOpponentDecklist(bool on);
 
+    /// Debugging: record each search's tree (slower; off by default) so that
+    /// lastTree() can print it — the options, visits and values of every
+    /// node, and what was played through between them. Nothing is written
+    /// anywhere: the caller prints the text.
+    void setRecordTree(bool on);
+    std::string lastTree(int max_depth, int min_visits) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
