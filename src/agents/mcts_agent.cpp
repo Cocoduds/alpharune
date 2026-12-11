@@ -206,6 +206,117 @@ public:
     }
 };
 
+// ─── Weighted evaluator ────────────────────────────────────────────────────
+//
+// Scores a position from several board signals instead of score alone. It
+// keeps the move prior (Prior()) of RiftboundHeuristicEvaluator; only
+// Evaluate() differs.
+//
+// Ordering of what matters:
+//   1. winning / 2. not losing: a finished game returns exactly +1 / -1.
+//      Every unfinished position is squashed into (-0.9, +0.9), so a won
+//      game always beats any board.
+//   3. Might on board (difference), with keyword bonuses (see mightScore)
+//   4. points (difference)
+//   5. cards in hand (difference)
+//   6. runes on board (difference; every channeled rune, ready or not)
+//   The weights below rank them; they are a first guess, meant to be tuned
+//   (or learned from self-play later).
+//
+// Settling (IsMctsSearch::setSettleLeaves): a leaf in the middle of a chain,
+// showdown or combat is misleading — the Might about to die in combat still
+// counts, the points about to be scored don't yet. With settling on, the
+// search plays the leaf's world forward with settle() until it is quiet, and
+// this evaluator scores that.
+class RiftboundWeightedEvaluator : public RiftboundHeuristicEvaluator {
+public:
+    // ---- Weights: tweak here ------------------------------------------------
+    static constexpr double kWeightMight  = 0.15;  // per point of Might
+    static constexpr double kWeightPoints = 0.10;  // per victory point
+    static constexpr double kWeightHand   = 0.05;  // per card in hand
+    static constexpr double kWeightRunes  = 0.03;  // per rune on board
+    // Bonus Might per point of a keyword, where the keyword is useful:
+    static constexpr double kShieldOnBattlefield = 0.5;  // Shield N at a battlefield
+    static constexpr double kAssaultInBase       = 0.5;  // Assault N in base
+    // (Disarm: a keyword of the next set, not in the engine yet. Once it is,
+    // add "+0.5 per point while in base" in mightScore.)
+    // Unfinished positions are scaled into (-kMaxNonTerminal, +kMaxNonTerminal).
+    static constexpr double kMaxNonTerminal = 0.9;
+    static constexpr int    kMaxSettleSteps = 200;
+    // -------------------------------------------------------------------------
+
+    std::vector<double> Evaluate(const ::open_spiel::State& state) override {
+        if (state.IsTerminal()) return state.Returns();
+        const auto* rb = dynamic_cast<const openspiel::RiftboundState*>(&state);
+        if (!rb) return {0.0, 0.0};
+        const double v = score(rb->engineState());
+        return {v, -v};
+    }
+
+    /// Player 1's value of a (non-terminal) position, in (-0.9, +0.9).
+    static double score(const GameState& s) {
+        const auto& p1 = s.player(PlayerId::Player1);
+        const auto& p2 = s.player(PlayerId::Player2);
+        const double might  = mightScore(s, PlayerId::Player1) - mightScore(s, PlayerId::Player2);
+        const double points = static_cast<double>(p1.score - p2.score);
+        const double hand   = static_cast<double>(p1.hand.size()) - static_cast<double>(p2.hand.size());
+        const double runes  = static_cast<double>(s.runesInBase(PlayerId::Player1).size()) -
+                              static_cast<double>(s.runesInBase(PlayerId::Player2).size());
+        const double x = kWeightMight * might + kWeightPoints * points +
+                         kWeightHand * hand + kWeightRunes * runes;
+        return kMaxNonTerminal * std::tanh(x);
+    }
+
+    /// Total Might of `player`'s units (base and battlefields), plus keyword
+    /// bonuses. Might is taken without the Assault / Shield it gets while
+    /// attacking / defending, so a unit counts the same in and out of combat.
+    static double mightScore(const GameState& s, PlayerId player) {
+        double total = 0.0;
+        for (GameObjectId id : s.allUnitsControlledBy(player)) {
+            const GameObject& u = s.getObject(id);
+            int might = u.current_might;
+            if (u.combat_designation == CombatDesignation::Attacker) might -= u.assault_value;
+            if (u.combat_designation == CombatDesignation::Defender) might -= u.shield_value;
+            total += std::max(might, 0);
+            if (u.isAtBattlefield()) total += kShieldOnBattlefield * u.shield_value;
+            if (u.isAtBase())        total += kAssaultInBase * u.assault_value;
+        }
+        return total;
+    }
+
+    /// Nothing pending: empty chain, no showdown, no combat staged or running.
+    static bool isQuiet(const GameState& s) {
+        if (!s.chain.items.empty()) return false;
+        if (s.turn.ns_state != NeutralShowdownState::Neutral) return false;
+        for (const auto& bf : s.battlefields) {
+            if (bf.showdown_staged || bf.combat_staged ||
+                bf.showdown_in_progress || bf.combat_in_progress) return false;
+        }
+        return true;
+    }
+
+    /// Plays `state` forward, in place, until it is quiet (or over): both
+    /// players pass whenever they may, otherwise take the engine's first
+    /// option (e.g. the default combat damage assignment). It assumes neither
+    /// player reacts any further: a bias, but the same for every leaf. At
+    /// most kMaxSettleSteps actions. In place, not on a clone: a sampled
+    /// world cannot be cloned in mid-chain (it refuses to be replayed).
+    static void settle(openspiel::RiftboundState& state) {
+        for (int step = 0; step < kMaxSettleSteps; ++step) {
+            if (state.IsTerminal() || isQuiet(state.engineState())) return;
+            const std::vector<Intent> intents = state.legalIntents();   // a copy
+            if (intents.empty()) return;
+            const std::vector<int> ids = openspiel::actionIds(intents, state.engineState());
+            size_t pick = 0;
+            for (size_t i = 0; i < intents.size(); ++i) {
+                if (intents[i].type == IntentType::PassPriority ||
+                    intents[i].type == IntentType::PassFocus) { pick = i; break; }
+            }
+            state.ApplyAction(ids[pick]);
+        }
+    }
+};
+
 } // namespace
 
 namespace {
@@ -502,6 +613,14 @@ public:
     void setSkipUnbranched(bool on) { skip_unbranched_ = on; }
     bool skipsUnbranched() const { return skip_unbranched_; }
 
+    /// Score leaves with `evaluator` from now on.
+    void setEvaluator(std::shared_ptr<::open_spiel::algorithms::Evaluator> evaluator) {
+        evaluator_ = std::move(evaluator);
+    }
+    /// Play each leaf forward until it is quiet before scoring it
+    /// (RiftboundWeightedEvaluator::settle). Off by default.
+    void setSettleLeaves(bool on) { settle_leaves_ = on; }
+
     /// Search the decision whose options are `live_legal`, one world per
     /// simulation from `make_world`.
     SearchSummary step(const WorldMaker& make_world, const std::vector<Intent>& live_legal) {
@@ -626,6 +745,13 @@ private:
         Node& node = nodes_[keyOf(state)];
         if (node.total_visits == kUnexpanded) {
             node.total_visits = 0;              // stepped out of the tree: expand
+            if (settle_leaves_) {
+                // The world is this simulation's own: settling it in place is safe.
+                if (auto* rb = dynamic_cast<openspiel::RiftboundState*>(&state)) {
+                    RiftboundWeightedEvaluator::settle(*rb);
+                    if (state.IsTerminal()) return state.Returns();
+                }
+            }
             return evaluator_->Evaluate(state);
         }
 
@@ -707,6 +833,7 @@ private:
     int max_simulations_;
     bool root_player_keys_;
     bool skip_unbranched_ = true;
+    bool settle_leaves_ = false;
     ::open_spiel::Player root_player_ = 0;
     std::map<Key, Node> nodes_;
     std::map<int, Child> root_;   // by index into the live legal list
@@ -800,6 +927,35 @@ const SearchSummary& IsMctsAgent::lastSearch() const { return impl_->last; }
 void IsMctsAgent::setCheckWorlds(bool on) { impl_->check_worlds = on; }
 long IsMctsAgent::worldsChecked() const { return impl_->worlds_checked; }
 void IsMctsAgent::setSearchEveryDecision(bool on) { impl_->search->setSkipUnbranched(!on); }
+void IsMctsAgent::setKnowsOpponentDecklist(bool on) {
+    if (!impl_->sampler) return;   // WorldModel::Perfect sees everything anyway
+    if (!on) {
+        impl_->sampler = std::make_unique<WorldSampler>(
+            static_cast<const openspiel::RiftboundGame&>(*impl_->game).cardDb());
+        return;
+    }
+    // Both decklists, read off a new game of the same decks: every card a
+    // player starts with is an object they own (the agent is told its seat
+    // only per decision, so both lists are given; the sampler uses the
+    // opponent's).
+    std::unique_ptr<::open_spiel::State> fresh = impl_->game->NewInitialState();
+    const auto& g = static_cast<const openspiel::RiftboundState&>(*fresh).engineState();
+    for (PlayerId p : {PlayerId::Player1, PlayerId::Player2}) {
+        std::vector<CardDefId> main_deck, runes;
+        for (const auto& [id, o] : g.objects) {
+            if (o.owner != p || o.isToken()) continue;
+            if (o.card_type == CardType::Rune) runes.push_back(o.card_def_id);
+            else if (o.card_type != CardType::Battlefield && o.card_type != CardType::Legend)
+                main_deck.push_back(o.card_def_id);
+        }
+        impl_->sampler->setKnownDecklist(p, std::move(main_deck), std::move(runes));
+    }
+}
+
+void IsMctsAgent::setWeightedEvaluator(bool settle_leaves) {
+    impl_->search->setEvaluator(std::make_shared<RiftboundWeightedEvaluator>());
+    impl_->search->setSettleLeaves(settle_leaves);
+}
 
 Intent IsMctsAgent::selectAction(const GameState& state,
                                  const std::vector<Intent>& legal_actions) {

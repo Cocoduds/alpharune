@@ -300,4 +300,87 @@ TEST_F(DeterminizerWorlds, TheOpponentsUnseenCardsComeFromTheirLegendsPoolNotThe
     EXPECT_GT(outside, total / 2) << "the drawn deck looks like the true decklist";
 }
 
+/// A player's whole decklist as the sampler takes it (Main Deck with the
+/// Chosen Champion; runes).
+void giveDecklist(WorldSampler& sampler, PlayerId owner, const DeckSubmission& d) {
+    std::vector<CardDefId> main_deck = d.main_deck;
+    if (d.chosen_champion != kInvalidId) main_deck.push_back(d.chosen_champion);
+    sampler.setKnownDecklist(owner, std::move(main_deck), d.rune_deck);
+}
+
+std::vector<CardDefId> hiddenCardsOf(const GameState& s, PlayerId p) {
+    std::vector<CardDefId> out;
+    for (auto id : s.player(p).hand) out.push_back(s.getObject(id).card_def_id);
+    for (auto id : s.player(p).main_deck) out.push_back(s.getObject(id).card_def_id);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// Known decklist: the opponent's unseen cards are exactly what is left of
+/// their list (the same multiset as the truth), but not in the true places.
+TEST_F(DeterminizerWorlds, AKnownDecklistDrawsTheOpponentsUnseenCardsFromWhatIsLeftOfIt) {
+    const DeckSubmission yi = DeckValidator::loadFromDeckList(deckFile("yi_rebuild.txt"), *db_);
+    const DeckSubmission fiora = DeckValidator::loadFromDeckList(deckFile("fiora.txt"), *db_);
+    WorldSampler sampler(*db_);
+    giveDecklist(sampler, PlayerId::Player1, yi);
+    giveDecklist(sampler, PlayerId::Player2, fiora);
+    EventBus bus;
+    GameEngine engine(*db_, bus, *registry_);
+    engine.beginGame(yi, fiora, 77);
+    const GameState& truth = engine.state();
+    const std::vector<CardDefId> true_cards = hiddenCardsOf(truth, PlayerId::Player2);
+    std::vector<CardDefId> true_runes;
+    for (auto id : truth.player(PlayerId::Player2).rune_deck)
+        true_runes.push_back(truth.getObject(id).card_def_id);
+    std::sort(true_runes.begin(), true_runes.end());
+    int reordered = 0;
+    for (uint64_t k = 0; k < 30; ++k) {
+        GameState world = truth;
+        std::mt19937_64 rng(k);
+        const WorldDraw draw = sampler.sample(world, PlayerId::Player1, rng);
+        EXPECT_GT(draw.drawn, 0);
+        EXPECT_TRUE(sampler.check(truth, world, PlayerId::Player1).empty());
+        EXPECT_EQ(hiddenCardsOf(world, PlayerId::Player2), true_cards) << "world " << k;
+        std::vector<CardDefId> runes;
+        for (auto id : world.player(PlayerId::Player2).rune_deck)
+            runes.push_back(world.getObject(id).card_def_id);
+        std::sort(runes.begin(), runes.end());
+        EXPECT_EQ(runes, true_runes) << "world " << k;
+        for (auto id : world.player(PlayerId::Player2).hand)
+            if (world.getObject(id).card_def_id != truth.getObject(id).card_def_id) {
+                ++reordered;
+                break;
+            }
+    }
+    EXPECT_GT(reordered, 15) << "the opponent's hand is not redrawn";
+}
+
+/// The whole-game sweep (agreement with knowledge, no leak of unseen cards)
+/// again, with both decklists known.
+TEST_F(DeterminizerWorlds, WithKnownDecklistsEveryWorldStillAgreesAndLeaksNothing) {
+    WorldSampler* const model_sampler = sampler_;
+    Tally t;
+    const std::vector<std::pair<const char*, const char*>> pairs = {
+        {"yi_rebuild.txt", "fiora.txt"}, {"leblanc.txt", "azir.txt"}};
+    uint64_t seed = 20261210;
+    RandomDeckBuilder builder(*db_);
+    std::vector<std::pair<DeckSubmission, DeckSubmission>> games;
+    for (const auto& [a, b] : pairs)
+        games.emplace_back(DeckValidator::loadFromDeckList(deckFile(a), *db_),
+                           DeckValidator::loadFromDeckList(deckFile(b), *db_));
+    for (uint64_t k = 1; k <= 2; ++k) games.emplace_back(builder.build(k), builder.build(k + 100));
+    for (const auto& [d1, d2] : games) {
+        WorldSampler known(*db_);
+        giveDecklist(known, PlayerId::Player1, d1);
+        giveDecklist(known, PlayerId::Player2, d2);
+        sampler_ = &known;
+        playGame(d1, d2, ++seed, "known decklists, seed " + std::to_string(seed), t);
+        sampler_ = model_sampler;
+    }
+    for (const auto& p : t.problems) ADD_FAILURE() << p;
+    EXPECT_GT(t.decisions, 300);
+    EXPECT_GT(t.leak_checks, 250);
+    EXPECT_GT(t.opp_hand_redrawn, t.worlds / 4) << "the opponent's hand is rarely redrawn";
+}
+
 }  // namespace riftbound::test::determinizer

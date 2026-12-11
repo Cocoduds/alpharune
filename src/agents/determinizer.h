@@ -49,6 +49,18 @@
 /// a Domain of the legend's, then a printing of it, as RandomDeckBuilder does.
 /// Taking "the true deck's unseen cards, shuffled" instead would hand the
 /// search the opponent's decklist.
+///
+/// ── Known decklist (opt-in: setKnownDecklist) ──
+///
+/// When the opponent's decklist is public (open-decklist play, or a deck
+/// being tested against a known target), the sampler can be given it. An
+/// unseen card is then drawn from that list minus every card of theirs the
+/// observer can identify (public zones, known hand cards, cards placed above),
+/// shuffled — so the search knows WHAT is left in their deck and hand, but
+/// still not which card is where. A facedown slot takes a [Hidden] card of
+/// what is left. Their unseen runes are likewise their rune list minus the
+/// runes the observer can see. If the list runs short (a card the list does
+/// not explain), the rest falls back to the deck model.
 
 #include "core/card_db.h"
 #include "core/game_object.h"
@@ -58,6 +70,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -105,13 +118,25 @@ public:
     /// opponent's card pool an observer is shown (ObserverView, T6).
     const DeckModel& model() const { return model_; }
 
+    /// The full decklist of `owner` (Main Deck incl. the Chosen Champion, and
+    /// runes), to draw that player's unseen cards from when they are the
+    /// observer's opponent (see "Known decklist" above).
+    void setKnownDecklist(PlayerId owner, std::vector<CardDefId> main_deck,
+                          std::vector<CardDefId> runes);
+
 private:
     using LegendPool = DeckModel::LegendPool;
     const LegendPool& poolFor(CardDefId legend) const { return model_.poolFor(legend); }
     const CardDef* def(CardDefId id) const { return model_.def(id); }
 
+    struct KnownDeck {
+        std::vector<CardDefId> main_deck;
+        std::vector<CardDefId> runes;
+    };
+
     const CardDB& db_;
     DeckModel model_;
+    std::optional<KnownDeck> known_[2];   // by playerIndex
 };
 
 } // namespace riftbound

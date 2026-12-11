@@ -167,6 +167,18 @@ public:
     /// that matter.
     void setSearchEveryDecision(bool on);
 
+    /// Score leaves with RiftboundWeightedEvaluator (Might, points, hand and
+    /// runes, each as a difference) instead of the score-only heuristic.
+    /// `settle_leaves`: first play a leaf in mid-chain / showdown / combat
+    /// forward, both players passing, until it is quiet.
+    void setWeightedEvaluator(bool settle_leaves);
+
+    /// Let the search know the opponent's decklist (open-decklist play): the
+    /// opponent's unseen cards are drawn from their list minus what has been
+    /// seen, instead of from every card their legend allows. Still honest
+    /// about which card is where (WorldSampler::setKnownDecklist).
+    void setKnowsOpponentDecklist(bool on);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

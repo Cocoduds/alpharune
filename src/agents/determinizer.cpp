@@ -4,6 +4,7 @@
 #include "engine/knowledge_tracker.h"
 
 #include <algorithm>
+#include <iterator>
 #include <set>
 #include <tuple>
 
@@ -96,6 +97,31 @@ void becomeCard(GameObject& obj, const CardDef& def) {
 }
 
 WorldSampler::WorldSampler(const CardDB& db) : db_(db), model_(db) {}
+
+void WorldSampler::setKnownDecklist(PlayerId owner, std::vector<CardDefId> main_deck,
+                                    std::vector<CardDefId> runes) {
+    known_[playerIndex(owner)] = KnownDeck{std::move(main_deck), std::move(runes)};
+}
+
+namespace {
+
+/// `list` minus `seen` (multisets; a card seen more often than listed takes
+/// nothing more away), sorted.
+std::vector<CardDefId> multisetMinus(std::vector<CardDefId> list, std::vector<CardDefId> seen) {
+    std::sort(list.begin(), list.end());
+    std::sort(seen.begin(), seen.end());
+    std::vector<CardDefId> out;
+    std::set_difference(list.begin(), list.end(), seen.begin(), seen.end(),
+                        std::back_inserter(out));
+    return out;
+}
+
+bool isMainDeckCard(const GameObject& o) {
+    return !o.isToken() && o.card_type != CardType::Rune &&
+           o.card_type != CardType::Battlefield && o.card_type != CardType::Legend;
+}
+
+} // namespace
 
 WorldDraw WorldSampler::sample(GameState& world, PlayerId observer,
                                std::mt19937_64& rng) const {
@@ -263,6 +289,34 @@ WorldDraw WorldSampler::sample(GameState& world, PlayerId observer,
         }
         for (const auto& [id, f] : moved_facts) facts[id] = f;
 
+        // Known decklist: what is left of it once every card of theirs the
+        // observer can identify is taken away. The slots still open are the
+        // only ones whose identity is not known, so it is every other card
+        // they own (their true identities are never read).
+        const std::optional<KnownDeck>& known = known_[playerIndex(opp)];
+        std::vector<CardDefId> remaining;
+        if (known) {
+            std::set<GameObjectId> unknown;
+            for (size_t j = 0; j < open.size(); ++j) if (!filled[j]) unknown.insert(open[j].id);
+            std::vector<CardDefId> seen;
+            for (const auto& [id, o] : world.objects) {
+                if (o.owner != opp || !isMainDeckCard(o) || unknown.count(id)) continue;
+                seen.push_back(o.card_def_id);
+            }
+            remaining = multisetMinus(known->main_deck, std::move(seen));
+            std::shuffle(remaining.begin(), remaining.end(), rng);
+        }
+        // The first card left that fits (any, or [Hidden] for a facedown slot).
+        auto takeKnown = [&](bool facedown) -> const CardDef* {
+            for (size_t i = 0; i < remaining.size(); ++i) {
+                const CardDef* d = def(remaining[i]);
+                if (!d || (facedown && !d->keywords.has(Keyword::Hidden))) continue;
+                remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(i));
+                return d;
+            }
+            return nullptr;
+        };
+
         // Everything else from the deck model: facedown slots first (they need
         // a [Hidden] card), then the rest in slot order.
         auto draw = [&](const std::vector<CardDefId>& from) -> const CardDef* {
@@ -284,7 +338,8 @@ WorldDraw WorldSampler::sample(GameState& world, PlayerId observer,
                 if (filled[j]) continue;
                 const bool facedown = open[j].place == Place::Facedown;
                 if ((pass == 0) != facedown) continue;
-                const CardDef* d = draw(facedown ? pool.hidden : pool.cards);
+                const CardDef* d = known ? takeKnown(facedown) : nullptr;
+                if (!d) d = draw(facedown ? pool.hidden : pool.cards);
                 if (!d) continue;
                 counts.add(*d);
                 becomeCard(world.getObject(open[j].id), *d);
@@ -293,11 +348,41 @@ WorldDraw WorldSampler::sample(GameState& world, PlayerId observer,
             }
         }
 
-        // Their rune deck: a Domain of the legend's, then a printing.
+        // Their rune deck: the runes the observer knows at a slot stay (T4);
+        // every other slot is unknown.
+        std::set<GameObjectId> unknown_runes;
+        for (auto id : opp_state.rune_deck) {
+            if (view.about(id).identity_known) ++out.kept;
+            else unknown_runes.insert(id);
+        }
+        // Known decklist: their runes minus the ones the observer can
+        // identify, shuffled into the unknown slots.
+        if (known) {
+            std::vector<CardDefId> seen;
+            for (const auto& [id, o] : world.objects) {
+                if (o.owner != opp || o.isToken() || o.card_type != CardType::Rune ||
+                    unknown_runes.count(id)) continue;
+                seen.push_back(o.card_def_id);
+            }
+            std::vector<CardDefId> left = multisetMinus(known->runes, std::move(seen));
+            std::shuffle(left.begin(), left.end(), rng);
+            size_t next = 0;
+            for (auto id : opp_state.rune_deck) {
+                if (next >= left.size()) break;
+                if (!unknown_runes.count(id)) continue;
+                const CardDef* d = def(left[next++]);
+                if (!d) continue;
+                becomeCard(world.getObject(id), *d);
+                unknown_runes.erase(id);
+                ++out.runes_drawn;
+            }
+        }
+        // The rest (all of them without a known list): a Domain of the
+        // legend's, then a printing.
         const auto& rune_lists = pool.runes.empty() ? model_.any().runes : pool.runes;
         if (!rune_lists.empty()) {
             for (auto id : opp_state.rune_deck) {
-                if (view.about(id).identity_known) { ++out.kept; continue; }   // known (T4)
+                if (!unknown_runes.count(id)) continue;
                 const auto& list = rune_lists[pick(rune_lists.size())];
                 const CardDef* d = def(list[pick(list.size())]);
                 if (!d) continue;
