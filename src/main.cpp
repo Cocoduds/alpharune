@@ -73,6 +73,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 
 namespace po = boost::program_options;
 namespace fs = std::filesystem;
@@ -421,6 +424,96 @@ std::string timestampDirName() {
 }
 
 } // namespace
+
+// ─── Rewind (web play with a human seat) ────────────────────────────────────
+// Every answer of the game is recorded. A rewind ends the game being played
+// and plays it again from the start with the same seed, giving the recorded
+// answers back up to the human decision chosen, which is then asked again.
+// The engine is a function of its seed and the answers, so the replayed
+// stretch is the game as it was (each answer is checked against the option
+// it was given for; at a mismatch the replay stops and play goes on live).
+// A god-mode edit is not an answer: rewinding past one loses it.
+struct RewindLog {
+    struct Step {
+        int index = -1;              // into the legal list
+        size_t options = 0;
+        Intent chosen;
+        bool rewind_point = false;   // a human seat's real choice
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Step> steps;
+    size_t pos = 0;             // decisions asked in this run
+    size_t replay_to = 0;       // answers given back from `steps` in this run
+    bool quiet = false;         // the server is muted for the replay
+    bool requested = false;     // a rewind is ending this run
+    bool shutdown = false;
+
+    // Caller holds mu.
+    std::optional<size_t> lastRewindPointLocked() const {
+        for (size_t k = steps.size(); k-- > 0;)
+            if (steps[k].rewind_point) return k;
+        return std::nullopt;
+    }
+};
+
+class RecordingSeat : public AgentInterface {
+public:
+    RecordingSeat(AgentInterface& inner, RewindLog& log, PlayServer* server, bool human)
+        : inner_(inner), log_(log), server_(server), human_(human) {}
+
+    Intent selectAction(const GameState& state, const std::vector<Intent>& legal) override {
+        return decide(state, legal, Prompt{});
+    }
+
+    Intent decide(const GameState& state, const std::vector<Intent>& legal,
+                  const Prompt& prompt) override {
+        bool unmute = false;
+        {
+            std::lock_guard<std::mutex> lock(log_.mu);
+            if (log_.pos < log_.replay_to) {
+                const auto& st = log_.steps[log_.pos];
+                if (st.index >= 0 && st.options == legal.size() &&
+                    legal[static_cast<size_t>(st.index)] == st.chosen) {
+                    ++log_.pos;
+                    return legal[static_cast<size_t>(st.index)];
+                }
+                std::cerr << "[rewind] the replay differs at decision " << log_.pos
+                          << "; playing on from there\n";
+                log_.steps.resize(log_.pos);
+                log_.replay_to = log_.pos;
+            }
+            if (log_.quiet) { log_.quiet = false; unmute = true; }
+        }
+        if (unmute && server_) server_->setQuiet(false);
+
+        Intent chosen = inner_.decide(state, legal, prompt);
+
+        std::lock_guard<std::mutex> lock(log_.mu);
+        if (log_.requested) return chosen;   // aborted for a rewind: not an answer
+        RewindLog::Step st;
+        auto it = std::find(legal.begin(), legal.end(), chosen);
+        st.index = it == legal.end() ? -1 : static_cast<int>(it - legal.begin());
+        st.options = legal.size();
+        st.chosen = chosen;
+        // Paying runes is answered by the board's auto-pay: going back to
+        // one would only be answered again. Go back to a real choice.
+        st.rewind_point = human_ && legal.size() > 1 &&
+            prompt.kind != PromptKind::RuneForEnergy &&
+            prompt.kind != PromptKind::RuneForPower &&
+            prompt.kind != PromptKind::AddForPayment;
+        log_.steps.push_back(std::move(st));
+        ++log_.pos;
+        log_.replay_to = std::max(log_.replay_to, log_.pos);
+        return chosen;
+    }
+
+private:
+    AgentInterface& inner_;
+    RewindLog& log_;
+    PlayServer* server_;
+    bool human_;
+};
 
 int main(int argc, char* argv[]) {
     po::options_description desc(
@@ -949,6 +1042,7 @@ int main(int argc, char* argv[]) {
     }
 
     // ── Web server (optional) ─────────────────────────────────────────────
+    RewindLog rewind;
     std::unique_ptr<PlayServer> server;
     // AI seats are wrapped once the server exists (see ServedAiSeat).
     std::unique_ptr<AgentInterface> published1, published2;
@@ -975,10 +1069,44 @@ int main(int argc, char* argv[]) {
         // Off loopback anyone on the network can reach the port; make them
         // need the URL this prints.
         if (!bind_is_loopback) server_config.access_token = randomToken();
-        server_config.on_shutdown_signal = [p1_human_ptr, p2_human_ptr] {
+        server_config.on_shutdown_signal = [p1_human_ptr, p2_human_ptr, &rewind] {
+            {
+                std::lock_guard<std::mutex> lock(rewind.mu);
+                rewind.shutdown = true;
+            }
+            rewind.cv.notify_all();
             if (p1_human_ptr) p1_human_ptr->abort();
             if (p2_human_ptr) p2_human_ptr->abort();
         };
+        if (any_human) {
+            server_config.can_rewind = [&rewind] {
+                std::lock_guard<std::mutex> lock(rewind.mu);
+                return !rewind.requested && !rewind.shutdown &&
+                       rewind.lastRewindPointLocked().has_value();
+            };
+            // Called with the server's state mutex held, with a human seat
+            // asked or the game over: cut the record back to the last human
+            // choice and end this run (the human seats concede); the game
+            // thread then plays it again.
+            server_config.on_rewind = [&rewind, p1_human_ptr, p2_human_ptr] {
+                {
+                    std::lock_guard<std::mutex> lock(rewind.mu);
+                    if (rewind.requested || rewind.shutdown) return false;
+                    auto k = rewind.lastRewindPointLocked();
+                    if (!k) return false;
+                    rewind.steps.resize(*k);
+                    rewind.replay_to = *k;
+                    rewind.requested = true;
+                    // Under the lock: the seat that returns the concede, and
+                    // the game thread waiting after a game over, see the
+                    // request together with the abort.
+                    if (p1_human_ptr) p1_human_ptr->abort();
+                    if (p2_human_ptr) p2_human_ptr->abort();
+                }
+                rewind.cv.notify_all();
+                return true;
+            };
+        }
 
         server = std::make_unique<PlayServer>(engine, renderer, card_db,
                                               std::move(server_config));
@@ -1043,32 +1171,104 @@ int main(int argc, char* argv[]) {
 
     // ── Run the single game in a worker thread; main waits for it ─────────
     std::atomic<bool> game_failed{false};
+    // A rewind (web play with a human seat) ends the run and plays the game
+    // again; after a game over the thread waits for a rewind or Ctrl+C.
+    const bool rewindable = server && any_human;
     std::thread game_thread([&] {
-        std::string last_line;
-        try {
-            auto result = engine.runGame(deck1, deck2, *seat1, *seat2, game_seed);
-            std::cout << "\nGame over: winner="
-                      << static_cast<int>(result.winner)
-                      << " | reason=" << result.termination_reason
-                      << " | turns=" << result.total_turns
-                      << "\n";
-            last_line = "[TRC] GAME_OVER: " + result.termination_reason;
-        } catch (const std::exception& e) {
-            std::cerr << "[engine] exception: " << e.what() << "\n";
-            game_failed.store(true);
-            last_line = std::string("[WRN] ENGINE_EXCEPTION: ") + e.what();
-        }
-        // Written on failure too: the replay up to the exception is what
-        // one needs to debug it.
-        if (replay) {
-            try {
-                replay->addTraceLine(last_line);
-                replay->writeHtml();
-                std::cout << "Replay saved to " << replay_path << "\n";
-            } catch (const std::exception& e) {
-                std::cerr << "Error: could not write replay: " << e.what() << "\n";
-                game_failed.store(true);
+        auto resumeHumans = [&] {
+            if (p1_human_ptr) p1_human_ptr->resume();
+            if (p2_human_ptr) p2_human_ptr->resume();
+        };
+        for (int run = 0;; ++run) {
+            if (run > 0) {
+                // Fresh AI seats: a search agent keeps a mirror of the game
+                // it was playing.
+                try {
+                    HumanAgent* unused = nullptr;
+                    if (!p1_human) agent1 = buildAgent(spec1, game_seed, game_seed * 2, deck1_path, deck2_path, registry_path, PlayerId::Player1, &unused, match_format);
+                    if (!p2_human) agent2 = buildAgent(spec2, game_seed, game_seed * 2 + 1, deck1_path, deck2_path, registry_path, PlayerId::Player2, &unused, match_format);
+                } catch (const std::exception& e) {
+                    std::cerr << "Failed to build agents: " << e.what() << "\n";
+                    game_failed.store(true);
+                    break;
+                }
+                seat1 = agent1.get();
+                seat2 = agent2.get();
+                if (server && !p1_human) {
+                    published1 = std::make_unique<ServedAiSeat>(*agent1, *server);
+                    seat1 = published1.get();
+                }
+                if (server && !p2_human) {
+                    published2 = std::make_unique<ServedAiSeat>(*agent2, *server);
+                    seat2 = published2.get();
+                }
             }
+            RecordingSeat rec1(*seat1, rewind, server.get(), p1_human);
+            RecordingSeat rec2(*seat2, rewind, server.get(), p2_human);
+            {
+                std::lock_guard<std::mutex> lock(rewind.mu);
+                rewind.pos = 0;
+                // Muted until the first decision asked live (see RecordingSeat).
+                rewind.quiet = rewindable && run > 0;
+            }
+            if (rewindable) server->setQuiet(run > 0);
+            if (replay) replay->clear();
+
+            std::string last_line;
+            bool failed = false;
+            try {
+                auto result = engine.runGame(deck1, deck2, rec1, rec2, game_seed);
+                last_line = "[TRC] GAME_OVER: " + result.termination_reason;
+                bool again = false;
+                {
+                    std::lock_guard<std::mutex> lock(rewind.mu);
+                    if (rewind.requested) { rewind.requested = false; again = true; }
+                }
+                if (rewindable) server->setQuiet(false);
+                if (again) {
+                    resumeHumans();
+                    server->notifyGameRestarted();
+                    std::cout << "[rewind] playing the game again to decision "
+                              << rewind.replay_to << "\n";
+                    continue;
+                }
+                std::cout << "\nGame over: winner="
+                          << static_cast<int>(result.winner)
+                          << " | reason=" << result.termination_reason
+                          << " | turns=" << result.total_turns
+                          << "\n";
+            } catch (const std::exception& e) {
+                std::cerr << "[engine] exception: " << e.what() << "\n";
+                game_failed.store(true);
+                failed = true;
+                last_line = std::string("[WRN] ENGINE_EXCEPTION: ") + e.what();
+            }
+            // Written on failure too: the replay up to the exception is what
+            // one needs to debug it.
+            if (replay) {
+                try {
+                    replay->addTraceLine(last_line);
+                    replay->writeHtml();
+                    std::cout << "Replay saved to " << replay_path << "\n";
+                } catch (const std::exception& e) {
+                    std::cerr << "Error: could not write replay: " << e.what() << "\n";
+                    game_failed.store(true);
+                }
+            }
+            if (failed || !rewindable || server->shutdownRequested()) break;
+
+            server->notifyGameFinished();
+            std::cout << "  Rewind in the browser to play on from an earlier decision, "
+                         "or Ctrl+C to quit.\n";
+            {
+                std::unique_lock<std::mutex> lock(rewind.mu);
+                rewind.cv.wait(lock, [&] { return rewind.requested || rewind.shutdown; });
+                if (rewind.shutdown) break;
+                rewind.requested = false;
+            }
+            resumeHumans();
+            server->notifyGameRestarted();
+            std::cout << "[rewind] playing the game again to decision " << rewind.replay_to << "\n";
         }
     });
 

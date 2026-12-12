@@ -60,6 +60,10 @@ public:
     /// Write the HTML file. Call once at game end.
     void writeHtml();
 
+    /// Forget everything recorded (the header is kept): the game is being
+    /// played again from the start (the play server's rewind).
+    void clear();
+
 private:
     const CardDB& db_;
     std::string output_path_;

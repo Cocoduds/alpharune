@@ -423,6 +423,12 @@ const CARD_IMAGES = /*__RIFTBOUND_CARD_IMAGES__*/;
     else if (m.type === 'edit_err') { log('edit err: ' + m.msg, 'err'); }
     else if (m.type === 'err')      { log('server: ' + m.msg, 'err'); }
     else if (m.type === 'log')      { logTrace(m.level, m.msg); }
+    else if (m.type === 'rewound')  {
+      // The game is being played again to an earlier decision: what the
+      // panels showed after it did not happen.
+      for (const id of ['log', 'recent']) { const e = $(id); if (e) e.innerHTML = ''; }
+      log('Rewound to your previous decision', 'ok');
+    }
     else if (m.type === 'seat')     {
       if (m.ok) { $('conn').textContent = 'connected as ' + (m.player === 'none' ? 'spectator' : m.player); }
       else if (wantSeat) { log('seat: ' + m.msg, 'err'); }

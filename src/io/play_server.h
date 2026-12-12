@@ -126,6 +126,14 @@ struct PlayServerConfig {
     /// signal the default disposition is restored, so a second one kills
     /// the process if shutdown wedges.
     std::function<void()> on_shutdown_signal;
+
+    /// Rewind (a game with a human seat): `can_rewind` says whether there is
+    /// an earlier decision of a human seat to go back to; `on_rewind` asks
+    /// for it and returns whether the request was taken. Both are called
+    /// with the state mutex held, only while a human seat is asked or the
+    /// game is over. Unset: no rewind (the button is not offered).
+    std::function<bool()> can_rewind;
+    std::function<bool()> on_rewind;
 };
 
 class PlayServer {
@@ -202,6 +210,14 @@ public:
     /// GameState is stable. Sends the terminal frame.
     void notifyGameFinished();
 
+    /// The game is being played again from its start (a rewind): it is no
+    /// longer finished.
+    void notifyGameRestarted();
+
+    /// While quiet (a rewind replaying the recorded answers) nothing is
+    /// sent: no log lines, no engine-state frames.
+    void setQuiet(bool on) noexcept { quiet_.store(on, std::memory_order_release); }
+
     /// Lock held while a server thread reads or edits GameState (see the
     /// file comment for when that is allowed).
     std::mutex& stateMutex() { return state_mutex_; }
@@ -231,6 +247,7 @@ private:
     std::mutex state_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> shutdown_requested_{false};
+    std::atomic<bool> quiet_{false};
 };
 
 /// An AI seat as the web UI sees it. Every AI seat of a game behind a

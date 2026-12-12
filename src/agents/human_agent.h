@@ -137,6 +137,15 @@ public:
         cv_engine_.notify_all();
     }
 
+    /// Undo abort(): the seat is asked again (the play server's rewind
+    /// aborts a game and plays it again with the same seats).
+    void resume() {
+        std::lock_guard<std::mutex> lock(mu_);
+        aborted_.store(false, std::memory_order_release);
+        pending_choice_.reset();
+        at_decision_ = false;
+    }
+
     /// UI-side: answer the pending decision with a legal-action index.
     /// Returns true if the choice was accepted and the engine woken; false
     /// if it was dropped — the engine is not waiting on a decision, the

@@ -235,6 +235,7 @@ struct PlayServer::Impl {
 
     void spectatorStep();
     void setSpectatorAutoplay(bool on, int delay_ms);
+
     void releaseSpectator();
 
     /// After a god-mode edit, with the engine parked on `agent`'s decision:
@@ -254,6 +255,13 @@ struct PlayServer::Impl {
 
     // The *Locked members require PlayServer::state_mutex_.
     Park parkedLocked();
+    /// A rewind may be asked for: a human seat is being asked (or the game
+    /// is over) and there is an earlier human decision. Caller holds the
+    /// state mutex.
+    bool canRewindLocked(const Park& park) const {
+        return (park.kind == Park::Kind::Human || park.kind == Park::Kind::Finished) &&
+               parent.config_.can_rewind && parent.config_.can_rewind();
+    }
     static std::string keyOf(const Park& park);
     RenderVisibility visibilityFor(const Park& park) const;
     json buildSnapshotLocked(const Park& park, const RenderVisibility& vis);
@@ -379,6 +387,7 @@ private:
         else if (type == "edit_reorder_deck")  handleEditReorderDeck(m);
         else if (type == "request_state")      impl_.broadcast();
         else if (type == "spectator_step")     impl_.spectatorStep();
+        else if (type == "rewind")             handleRewind();
         else if (type == "spectator_autoplay") {
             impl_.setSpectatorAutoplay(boolFieldOr(m, "on", false),
                                        intFieldOr(m, "delay_ms", 600));
@@ -423,6 +432,28 @@ private:
     /// A `choose` answers exactly the decision it names. Anything else —
     /// a click that arrives after the engine moved on, a second click, an
     /// index that is not on offer — is refused, never guessed at.
+    /// `{"type":"rewind"}`: go back to the last decision a human seat
+    /// answered and ask it again (see PlayServerConfig::on_rewind).
+    void handleRewind() {
+        if (impl_.seatBound() && seat() == PlayerId::None) {
+            sendErr("a spectator cannot rewind");
+            return;
+        }
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lock(server_.stateMutex());
+            if (impl_.canRewindLocked(impl_.parkedLocked())) {
+                // Muted first: the game being ended concedes, and that is
+                // not to be shown. The replay unmutes at the decision asked.
+                server_.setQuiet(true);
+                ok = server_.config().on_rewind();
+                if (!ok) server_.setQuiet(false);
+            }
+        }
+        if (!ok) { sendErr("nothing to rewind to"); return; }
+        impl_.sendAll(json{{"type", "rewound"}}.dump());
+    }
+
     void handleChoose(const json& m) {
         auto player_str = strField(m, "player");
         PlayerId pid = strToPlayer(player_str);
@@ -1031,6 +1062,7 @@ json PlayServer::Impl::buildFrameLocked(const Park& park, bool can_read, Audienc
     frame["player"] = playerToStr(park.player);
     frame["god_mode"] = parent.config_.god_mode_enabled;
     frame["engine_busy"] = park.kind == Park::Kind::Busy;
+    frame["can_rewind"] = canRewindLocked(park);
     // Only seat-bound frames say whose they are: a Shared frame is exactly
     // what it was before sessions had seats.
     if (audience != Shared)
@@ -1239,7 +1271,7 @@ void PlayServer::awaitSpectatorStep(const std::vector<Intent>& legal, const Inte
 }
 
 void PlayServer::publishEngineState() {
-    if (!running_.load()) return;
+    if (!running_.load() || quiet_.load(std::memory_order_acquire)) return;
     impl_->broadcast(/*on_engine_thread=*/true);
 }
 
@@ -1250,6 +1282,12 @@ void PlayServer::notifyDecisionMade() {
 void PlayServer::notifyGameFinished() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     impl_->engine_finished = true;
+    if (running_.load()) impl_->broadcastLocked(false);
+}
+
+void PlayServer::notifyGameRestarted() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    impl_->engine_finished = false;
     if (running_.load()) impl_->broadcastLocked(false);
 }
 
@@ -1411,6 +1449,9 @@ void PlayServer::broadcastLog(const std::string& level, const std::string& messa
         std::lock_guard<std::mutex> lock(impl_->prompt_mu);
         impl_->last_prompt = std::move(prompt);
     }
+    // Replaying for a rewind: the prompt above is kept (it heads the
+    // decision the replay stops at), the line is not sent.
+    if (quiet_.load(std::memory_order_acquire)) return;
 
     // A line that names a card as it is drawn, mulliganed, hidden or looked
     // at is tagged with the players who may read it (LogEvent::audience).

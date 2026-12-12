@@ -72,6 +72,14 @@ void ReplayWriter::setNextWinProb(double mean_value, int sims, int deciding_play
     pending_mcts_player_ = deciding_player;
 }
 
+void ReplayWriter::clear() {
+    snapshots_.clear();
+    pending_trace_.clear();
+    pending_mcts_value_  = -2.0;
+    pending_mcts_sims_   = 0;
+    pending_mcts_player_ = -1;
+}
+
 void ReplayWriter::addTraceLine(const std::string& line) {
     pending_trace_.push_back(line);
 }
